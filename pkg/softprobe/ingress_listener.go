@@ -334,6 +334,7 @@ func (l *IngressListener) handleReplayRequest(
 			Mode:            ModeReplay,
 			RecordedTraceID: meta.RecordedTraceID,
 			ReplayID:        meta.ReplayID,
+			ReplayToken:     meta.ReplayToken,
 			SegmentID:       meta.SegmentID,
 		}
 	}
@@ -515,7 +516,7 @@ func (l *IngressListener) commitReplayServletResult(
 		ResponseBody:    string(decodedRespBody),
 	})
 
-	saveCtx, cancel := context.WithTimeout(ctx, defaultSaveResultTTL)
+	saveCtx, cancel := context.WithTimeout(WithReplayToken(ctx, sess.ReplayToken), defaultSaveResultTTL)
 	defer cancel()
 	if _, err := l.backendClient.SaveReplayServletResult(saveCtx, mocker); err != nil {
 		l.log.Warn("failed saving replay servlet result", "trace_id", traceIDHex, "replay_id", sess.ReplayID, "error", err)

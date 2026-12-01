@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"math"
 	"net/url"
+	"os"
+	"strings"
 )
 
 const (
@@ -16,6 +18,7 @@ const (
 	DefaultExcludeErrorResponses = true
 	DefaultIngressProxyPort      = 18088
 	DefaultEgressProxyPort       = 18089
+	EnvIngestionKey              = "SP_INGESTION_KEY"
 )
 
 type Config struct {
@@ -23,6 +26,7 @@ type Config struct {
 	AppID                 string
 	BackendURL            string
 	VectorLogsURL         string
+	IngestionKey          string
 	Env                   string
 	RecordRate            float64
 	ExcludeErrorResponses bool
@@ -43,7 +47,26 @@ func (c Config) WithDefaults() Config {
 	if c.MaxBodyBytes == 0 {
 		c.MaxBodyBytes = DefaultMaxBodyBytes
 	}
+	if strings.TrimSpace(c.IngestionKey) == "" {
+		c.IngestionKey = strings.TrimSpace(os.Getenv(EnvIngestionKey))
+	} else {
+		c.IngestionKey = strings.TrimSpace(c.IngestionKey)
+	}
 	return c
+}
+
+func FormatBearerAuthHeader(key string) string {
+	trimmed := strings.TrimSpace(key)
+	if trimmed == "" {
+		return ""
+	}
+	if len(trimmed) > 7 && strings.EqualFold(trimmed[:7], "Bearer ") {
+		trimmed = strings.TrimSpace(trimmed[7:])
+	}
+	if trimmed == "" {
+		return ""
+	}
+	return "Bearer " + trimmed
 }
 
 func (c Config) IsDefault() bool {

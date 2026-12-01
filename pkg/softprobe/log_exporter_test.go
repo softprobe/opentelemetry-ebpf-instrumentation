@@ -260,3 +260,46 @@ func TestLogExporterAgentSourceExplicitReplayIDAndSpanEnricherEmission(t *testin
 	assert.Equal(t, LogSourceAgent, src2.Str())
 	assert.Equal(t, "softprobe recorded HttpClient /ndc/v21.3/airshopping", records[2].Body().Str())
 }
+
+func TestLogExporterSendsAuthorizationHeaderForIngestionKey(t *testing.T) {
+	authHeaderCh := make(chan string, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case authHeaderCh <- r.Header.Get("Authorization"):
+		default:
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	reg := NewReplayRegistry(16, time.Minute)
+	traceID := [16]byte{0x11, 0x22, 0x33, 0x44, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	spanID := [8]byte{0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80}
+
+	exp := NewLogExporter(Config{
+		Enabled:       true,
+		AppID:         "travel-ota",
+		VectorLogsURL: srv.URL + "/v1/logs",
+		IngestionKey:  "spk_log_secret_123",
+	}, reg, WithLogFlushInterval(20*time.Millisecond))
+	require.NotNil(t, exp)
+
+	assert.True(t, exp.Enqueue(LogRecordInput{
+		TraceID:      traceID,
+		SpanID:       spanID,
+		Source:       LogSourceAgent,
+		SeverityText: "INFO",
+		Body:         "authenticated log line",
+	}))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	require.NoError(t, exp.Close(ctx))
+
+	select {
+	case auth := <-authHeaderCh:
+		assert.Equal(t, "Bearer spk_log_secret_123", auth)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for log exporter request")
+	}
+}

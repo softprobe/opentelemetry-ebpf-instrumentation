@@ -6,6 +6,8 @@ package convert // import "go.opentelemetry.io/obi/internal/config/convert"
 import (
 	"errors"
 	"fmt"
+	"os"
+	"strings"
 
 	"go.opentelemetry.io/obi/internal/config/schema"
 	"go.opentelemetry.io/obi/pkg/obi"
@@ -33,6 +35,7 @@ func softprobeExtension(cfg softprobe.Config) *schema.Softprobe {
 		AppID:                 cfg.AppID,
 		BackendURL:            cfg.BackendURL,
 		VectorLogsURL:         cfg.VectorLogsURL,
+		IngestionKey:          cfg.IngestionKey,
 		Env:                   cfg.Env,
 		RecordRate:            cfg.RecordRate,
 		ExcludeErrorResponses: &excludeErrors,
@@ -61,6 +64,7 @@ func applyV2Softprobe(cfg *obi.Config, src *schema.Softprobe, complete bool) err
 		AppID:                 src.AppID,
 		BackendURL:            src.BackendURL,
 		VectorLogsURL:         src.VectorLogsURL,
+		IngestionKey:          src.IngestionKey,
 		Env:                   src.Env,
 		RecordRate:            src.RecordRate,
 		ExcludeErrorResponses: excludeErrors,
@@ -73,6 +77,10 @@ func applyV2Softprobe(cfg *obi.Config, src *schema.Softprobe, complete bool) err
 		if resolved.RecordRate == 0 && !src.Enabled {
 			resolved.RecordRate = softprobe.DefaultRecordRate
 		}
+	} else if strings.TrimSpace(resolved.IngestionKey) == "" {
+		resolved.IngestionKey = strings.TrimSpace(os.Getenv(softprobe.EnvIngestionKey))
+	} else {
+		resolved.IngestionKey = strings.TrimSpace(resolved.IngestionKey)
 	}
 
 	if err := resolved.Validate(); err != nil {

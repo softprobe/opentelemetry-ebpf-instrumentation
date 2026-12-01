@@ -93,3 +93,26 @@ func TestApplySoftprobeRuntimeDefaultsPreservesExplicitBufferSizes(t *testing.T)
 	assert.Equal(t, config.ContextPropagationAll, cfg.EBPF.ContextPropagation)
 	assert.False(t, cfg.EBPF.LogEnricher.Enabled())
 }
+
+func TestApplySoftprobeRuntimeDefaultsWiresIngestionKeyHeaders(t *testing.T) {
+	t.Setenv(softprobe.EnvIngestionKey, "spk_live_workspace_key")
+	cfg := DefaultConfig
+	cfg.Softprobe = softprobe.Config{
+		Enabled:    true,
+		AppID:      "travel-ota",
+		BackendURL: "http://sp-app:8090",
+	}
+
+	cfg.ApplySoftprobeRuntimeDefaults()
+
+	traceHeaders := map[string]string{}
+	metricHeaders := map[string]string{}
+	logHeaders := map[string]string{}
+	cfg.Traces.InjectHeaders(traceHeaders)
+	cfg.OTELMetrics.InjectHeaders(metricHeaders)
+	cfg.Logs.InjectHeaders(logHeaders)
+
+	assert.Equal(t, "Bearer spk_live_workspace_key", traceHeaders["Authorization"])
+	assert.Equal(t, "Bearer spk_live_workspace_key", metricHeaders["Authorization"])
+	assert.Equal(t, "Bearer spk_live_workspace_key", logHeaders["Authorization"])
+}

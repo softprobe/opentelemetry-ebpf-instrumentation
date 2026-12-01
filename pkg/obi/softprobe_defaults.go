@@ -93,4 +93,40 @@ func (c *Config) ApplySoftprobeRuntimeDefaults() {
 			}},
 		}}
 	}
+
+	if authHeader := softprobe.FormatBearerAuthHeader(c.Softprobe.IngestionKey); authHeader != "" {
+		prevTracesInject := c.Traces.InjectHeaders
+		c.Traces.InjectHeaders = func(dst map[string]string) {
+			if prevTracesInject != nil {
+				prevTracesInject(dst)
+			}
+			if dst != nil {
+				if _, exists := dst["Authorization"]; !exists {
+					dst["Authorization"] = authHeader
+				}
+			}
+		}
+		prevMetricsInject := c.OTELMetrics.InjectHeaders
+		c.OTELMetrics.InjectHeaders = func(dst map[string]string) {
+			if prevMetricsInject != nil {
+				prevMetricsInject(dst)
+			}
+			if dst != nil {
+				if _, exists := dst["Authorization"]; !exists {
+					dst["Authorization"] = authHeader
+				}
+			}
+		}
+		prevLogsInject := c.Logs.InjectHeaders
+		c.Logs.InjectHeaders = func(dst map[string]string) {
+			if prevLogsInject != nil {
+				prevLogsInject(dst)
+			}
+			if dst != nil {
+				if _, exists := dst["Authorization"]; !exists {
+					dst["Authorization"] = authHeader
+				}
+			}
+		}
+	}
 }

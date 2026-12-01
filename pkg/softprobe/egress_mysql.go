@@ -967,7 +967,7 @@ func (h *MySQLProtocolHandler) queryDatabaseMock(
 		queryMocker.TargetResponse.SetAttribute(AttrLocalRelease, "1")
 	}
 
-	qRes, qErr := h.backendClient.QueryRecord(ctx, queryMocker, MockStrategyDatabase)
+	qRes, qErr := h.backendClient.QueryRecord(WithReplayToken(ctx, sess.ReplayToken), queryMocker, MockStrategyDatabase)
 	if qErr != nil {
 		if localIgnored {
 			h.stats.SkipMockForwards.Add(1)

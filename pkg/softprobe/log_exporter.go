@@ -221,6 +221,9 @@ func (l *LogExporter) sendBatch(ctx context.Context, batch []LogRecordInput) err
 		return fmt.Errorf("creating OTLP logs HTTP request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/x-protobuf")
+	if authVal := FormatBearerAuthHeader(l.cfg.IngestionKey); authVal != "" {
+		req.Header.Set("Authorization", authVal)
+	}
 
 	resp, err := l.client.Do(req)
 	if err != nil {
