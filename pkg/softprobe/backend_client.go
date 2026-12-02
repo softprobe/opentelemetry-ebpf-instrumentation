@@ -273,9 +273,6 @@ func (c *BackendClient) postJSON(
 	if authVal := FormatBearerAuthHeader(c.ingestionKey); authVal != "" {
 		req.Header.Set("Authorization", authVal)
 	}
-	if replayToken := ReplayTokenFromContext(ctx); replayToken != "" {
-		req.Header.Set(HeaderReplayToken, replayToken)
-	}
 	for k, v := range extraHeaders {
 		req.Header.Set(k, v)
 	}

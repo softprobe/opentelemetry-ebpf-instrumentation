@@ -666,7 +666,6 @@ func (h *HTTPProtocolHandler) handleReplayOutbound(
 	sess *ReplaySession,
 	serverSpanID [8]byte,
 ) (*http.Response, bool, error) {
-	ctx = WithReplayToken(ctx, sess.ReplayToken)
 	reqPath := "/"
 	rawQuery := ""
 	if req.URL != nil {
@@ -943,9 +942,6 @@ func (h *HTTPProtocolHandler) forwardLiveRequestWithBody(
 	outReq.Host = targetAuthority
 	outReq.ContentLength = int64(len(rawReqBody))
 	copyForwardHeaders(outReq.Header, req.Header)
-	if replayToken := ReplayTokenFromContext(ctx); replayToken != "" && outReq.Header.Get(HeaderReplayToken) == "" {
-		outReq.Header.Set(HeaderReplayToken, replayToken)
-	}
 
 	tr := h.transportFor(origDst, isTLS, serverName)
 	resp, err := tr.RoundTrip(outReq)

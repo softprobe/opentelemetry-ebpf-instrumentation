@@ -4,7 +4,6 @@
 package softprobe // import "go.opentelemetry.io/obi/pkg/softprobe"
 
 import (
-	"context"
 	"maps"
 	"slices"
 	"strings"
@@ -13,27 +12,6 @@ import (
 
 	"github.com/hashicorp/golang-lru/v2/expirable"
 )
-
-type replayTokenContextKey struct{}
-
-func WithReplayToken(ctx context.Context, token string) context.Context {
-	trimmed := strings.TrimSpace(token)
-	if trimmed == "" {
-		return ctx
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	return context.WithValue(ctx, replayTokenContextKey{}, trimmed)
-}
-
-func ReplayTokenFromContext(ctx context.Context) string {
-	if ctx == nil {
-		return ""
-	}
-	val, _ := ctx.Value(replayTokenContextKey{}).(string)
-	return strings.TrimSpace(val)
-}
 
 const (
 	DefaultReplayRegistrySize = 16384
@@ -57,7 +35,6 @@ type ReplaySession struct {
 	Mode               TrafficMode
 	RecordedTraceID    string
 	ReplayID           string
-	ReplayToken        string
 	SegmentID          string
 	IgnoreDependencies bool
 	ExclusionOps       OperationFilterMap
@@ -189,7 +166,6 @@ func (r *ReplayRegistry) RegisterInbound(meta InboundReplayMetadata) (*ReplaySes
 		Mode:               meta.Mode,
 		RecordedTraceID:    meta.RecordedTraceID,
 		ReplayID:           meta.ReplayID,
-		ReplayToken:        meta.ReplayToken,
 		SegmentID:          meta.SegmentID,
 		IgnoreDependencies: meta.IgnoreDependencies,
 		ExclusionOps:       meta.ExclusionOperations,

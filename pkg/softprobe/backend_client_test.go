@@ -266,21 +266,18 @@ func TestBackendClientServletSaveRealCallAndAgentStatus(t *testing.T) {
 	assert.True(t, secondStatus.NotModified)
 }
 
-func TestBackendClientIngestionKeyAndReplayTokenHeaders(t *testing.T) {
+func TestBackendClientIngestionKeyHeaders(t *testing.T) {
 	var seen []struct {
-		path        string
-		authHeader  string
-		replayToken string
+		path       string
+		authHeader string
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		seen = append(seen, struct {
-			path        string
-			authHeader  string
-			replayToken string
+			path       string
+			authHeader string
 		}{
-			path:        r.URL.Path,
-			authHeader:  r.Header.Get("Authorization"),
-			replayToken: r.Header.Get(HeaderReplayToken),
+			path:       r.URL.Path,
+			authHeader: r.Header.Get("Authorization"),
 		})
 		switch r.URL.Path {
 		case EndpointRecordQuery:
@@ -298,7 +295,7 @@ func TestBackendClientIngestionKeyAndReplayTokenHeaders(t *testing.T) {
 	require.NoError(t, err)
 	defer client.Close()
 
-	ctx := WithReplayToken(t.Context(), "scoped-replay-jwt-1")
+	ctx := t.Context()
 	meta := sampleSpanMeta()
 	meta.ReplayID = "replay-header-check"
 
@@ -327,6 +324,5 @@ func TestBackendClientIngestionKeyAndReplayTokenHeaders(t *testing.T) {
 	require.Len(t, seen, 3)
 	for _, entry := range seen {
 		assert.Equal(t, "Bearer spk_test_token", entry.authHeader, "endpoint=%s", entry.path)
-		assert.Equal(t, "scoped-replay-jwt-1", entry.replayToken, "endpoint=%s", entry.path)
 	}
 }

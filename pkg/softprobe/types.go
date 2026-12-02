@@ -40,7 +40,6 @@ const (
 	HeaderMustMock            = "mustMock"
 	HeaderAppID               = "sp-app-id"
 	HeaderReplayID            = "sp-replay-id"
-	HeaderReplayToken         = "sp-replay-token"
 	HeaderRecordID            = "sp-record-id"
 	HeaderTargetTraceID       = "sp-target-trace-id"
 )
@@ -663,7 +662,6 @@ type InboundReplayMetadata struct {
 	ScheduleReplay      string
 	RecordedTraceID     string
 	ReplayID            string
-	ReplayToken         string
 	SegmentID           string
 	IgnoreDependencies  bool
 	ExclusionOperations OperationFilterMap
@@ -708,7 +706,6 @@ func ExtractInboundReplay(headers http.Header) (InboundReplayMetadata, bool) {
 		meta.RecordedTraceID = meta.TraceContext.TraceIDHex()
 	}
 	meta.ReplayID = firstNonEmpty(ts.ReplayID, replayHeader)
-	meta.ReplayToken = strings.TrimSpace(headers.Get(HeaderReplayToken))
 	meta.SegmentID = strings.TrimSpace(headers.Get(HeaderSegmentID))
 	meta.IgnoreDependencies = strings.EqualFold(strings.TrimSpace(headers.Get(HeaderIgnoreDependencies)), "true")
 	meta.ExclusionOperations = ParseOperationFilterHeader(headers.Get(HeaderExclusionOperations))

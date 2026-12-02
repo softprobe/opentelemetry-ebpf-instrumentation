@@ -474,7 +474,7 @@ func (h *RedisProtocolHandler) handleReplayCommand(
 		queryMocker.TargetResponse.SetAttribute(AttrLocalRelease, "1")
 	}
 
-	qCtx, cancel := context.WithTimeout(WithReplayToken(ctx, sess.ReplayToken), defaultUpstreamDialTTL)
+	qCtx, cancel := context.WithTimeout(ctx, defaultUpstreamDialTTL)
 	qRes, qErr := h.backendClient.QueryRecord(qCtx, queryMocker, MockStrategyRedis)
 	cancel()
 	if qErr != nil {

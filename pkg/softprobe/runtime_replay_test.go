@@ -1505,31 +1505,23 @@ func TestRuntimeInterceptsDelayedTLSClientHello(t *testing.T) {
 	assert.Equal(t, `<OrderViewRS><OrderID>ORD-DELAYED</OrderID></OrderViewRS>`, string(captured.ResponseBody))
 }
 
-func TestIngressAndEgressPropagateReplayTokenAndIngestionKey(t *testing.T) {
+func TestIngressAndEgressAttachIngestionKey(t *testing.T) {
 	const (
 		recordedTraceHex = "f0e1d2c3b4a5968778695a4b3c2d1e0f"
 		replayIDHex      = "aa11bb22cc33dd44"
 		segmentIDHex     = "11aa22bb33cc44dd"
-		expectedToken    = "tok_ws_a_travel_ota_replay"
 		expectedKey      = "spk_ws_a_secret"
 	)
 
 	var (
 		mu              sync.Mutex
 		queryAuths      []string
-		queryTokens     []string
 		servletSaveAuth string
-		servletSaveTok  string
-		upstreamTok     string
-		reportedTok     string
 		reportedAuth    string
 	)
 	reportedDone := make(chan struct{}, 1)
 
 	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		upstreamTok = r.Header.Get(HeaderReplayToken)
-		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"upstreamSkip":true}`))
 	}))
@@ -1546,7 +1538,6 @@ func TestIngressAndEgressPropagateReplayTokenAndIngestionKey(t *testing.T) {
 			if qm.CategoryType == CategoryServlet {
 				mu.Lock()
 				servletSaveAuth = r.Header.Get("Authorization")
-				servletSaveTok = r.Header.Get(HeaderReplayToken)
 				mu.Unlock()
 				w.Header().Set("Content-Type", "application/zstd")
 				_, _ = w.Write(EmptyInstanceZstdBytes)
@@ -1554,7 +1545,6 @@ func TestIngressAndEgressPropagateReplayTokenAndIngestionKey(t *testing.T) {
 			}
 			mu.Lock()
 			queryAuths = append(queryAuths, r.Header.Get("Authorization"))
-			queryTokens = append(queryTokens, r.Header.Get(HeaderReplayToken))
 			mu.Unlock()
 			sentinel := &SpMocker{
 				CategoryType: CategoryHTTPClient,
@@ -1571,7 +1561,6 @@ func TestIngressAndEgressPropagateReplayTokenAndIngestionKey(t *testing.T) {
 		case "/api/storage/replay/realCallResult":
 			mu.Lock()
 			reportedAuth = r.Header.Get("Authorization")
-			reportedTok = r.Header.Get(HeaderReplayToken)
 			mu.Unlock()
 			select {
 			case reportedDone <- struct{}{}:
@@ -1657,7 +1646,6 @@ func TestIngressAndEgressPropagateReplayTokenAndIngestionKey(t *testing.T) {
 	req.Header.Set(HeaderScheduleReplay, "true")
 	req.Header.Set(HeaderTracestate, "sp=mode:replay;tid:"+recordedTraceHex+";rid:"+replayIDHex)
 	req.Header.Set(HeaderSegmentID, segmentIDHex)
-	req.Header.Set(HeaderReplayToken, expectedToken)
 
 	resp, err := http.DefaultClient.Do(req)
 	require.NoError(t, err)
@@ -1675,10 +1663,6 @@ func TestIngressAndEgressPropagateReplayTokenAndIngestionKey(t *testing.T) {
 	defer mu.Unlock()
 	require.NotEmpty(t, queryAuths)
 	assert.Equal(t, []string{"Bearer " + expectedKey}, queryAuths)
-	assert.Equal(t, []string{expectedToken}, queryTokens)
 	assert.Equal(t, "Bearer "+expectedKey, servletSaveAuth)
-	assert.Equal(t, expectedToken, servletSaveTok)
-	assert.Equal(t, expectedToken, upstreamTok)
 	assert.Equal(t, "Bearer "+expectedKey, reportedAuth)
-	assert.Equal(t, expectedToken, reportedTok)
 }
