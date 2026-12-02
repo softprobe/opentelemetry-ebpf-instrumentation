@@ -79,10 +79,17 @@ func WithTimeout(timeout time.Duration) ClientOption {
 	}
 }
 
+func WithIngestionKey(key string) ClientOption {
+	return func(c *BackendClient) {
+		c.ingestionKey = strings.TrimSpace(key)
+	}
+}
+
 type BackendClient struct {
-	baseURL    string
-	httpClient *http.Client
-	zstdDec    *zstd.Decoder
+	baseURL      string
+	httpClient   *http.Client
+	zstdDec      *zstd.Decoder
+	ingestionKey string
 }
 
 func NewBackendClient(baseURL string, opts ...ClientOption) (*BackendClient, error) {
@@ -263,6 +270,9 @@ func (c *BackendClient) postJSON(
 		return nil, nil, 0, fmt.Errorf("building request for %s: %w", endpoint, err)
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if authVal := FormatBearerAuthHeader(c.ingestionKey); authVal != "" {
+		req.Header.Set("Authorization", authVal)
+	}
 	for k, v := range extraHeaders {
 		req.Header.Set(k, v)
 	}

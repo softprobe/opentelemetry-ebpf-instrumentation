@@ -32,6 +32,7 @@ func TestSoftprobeV2DefaultsAndRoundTrip(t *testing.T) {
 	require.Equal(t, 262144, cfg.Softprobe.MaxBodyBytes)
 
 	cfg.Softprobe.VectorLogsURL = "http://vector:8686/logs"
+	cfg.Softprobe.IngestionKey = "spk_test_roundtrip_123"
 	cfg.Softprobe.Env = "staging"
 	cfg.Softprobe.RecordRate = 0.5
 	cfg.Softprobe.ExcludeErrorResponses = false
@@ -84,4 +85,13 @@ func TestDisabledSoftprobeV2SkipsRuntimeValidation(t *testing.T) {
 	cfg, err := V2ToRuntime(ext)
 	require.NoError(t, err)
 	require.False(t, cfg.Softprobe.Enabled)
+}
+
+func TestSoftprobeV2IngestionKeyEnvFallback(t *testing.T) {
+	t.Setenv(softprobe.EnvIngestionKey, "spk_env_fallback_456")
+	_, ext, err := schema.ParseStandaloneYAML([]byte(softprobeYAML("      enabled: true\n      app_id: travel-ota\n")))
+	require.NoError(t, err)
+	cfg, err := V2ToRuntime(ext)
+	require.NoError(t, err)
+	require.Equal(t, "spk_env_fallback_456", cfg.Softprobe.IngestionKey)
 }

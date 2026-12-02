@@ -166,7 +166,7 @@ func NewRuntime(cfg Config, opts ...RuntimeOption) (*Runtime, error) {
 	}
 
 	if rt.backendClient == nil && rt.cfg.BackendURL != "" {
-		bc, err := NewBackendClient(rt.cfg.BackendURL)
+		bc, err := NewBackendClient(rt.cfg.BackendURL, WithIngestionKey(rt.cfg.IngestionKey))
 		if err != nil {
 			return nil, fmt.Errorf("initializing softprobe backend client: %w", err)
 		}
@@ -620,6 +620,9 @@ func (r *Runtime) bootstrapAgentLoad(host string) {
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if authVal := FormatBearerAuthHeader(r.cfg.IngestionKey); authVal != "" {
+		req.Header.Set("Authorization", authVal)
+	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		r.log.Debug("failed bootstrapping softprobe agent config", "error", err)

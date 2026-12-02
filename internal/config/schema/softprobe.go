@@ -8,6 +8,7 @@ type Softprobe struct {
 	AppID                 string  `yaml:"app_id"`
 	BackendURL            string  `yaml:"backend_url"`
 	VectorLogsURL         string  `yaml:"vector_logs_url"`
+	IngestionKey          string  `yaml:"ingestion_key"`
 	Env                   string  `yaml:"env"`
 	RecordRate            float64 `yaml:"record_rate"`
 	ExcludeErrorResponses *bool   `yaml:"exclude_error_responses,omitempty"`

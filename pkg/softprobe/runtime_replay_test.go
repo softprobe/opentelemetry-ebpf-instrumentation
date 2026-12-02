@@ -1504,3 +1504,165 @@ func TestRuntimeInterceptsDelayedTLSClientHello(t *testing.T) {
 	require.True(t, ok, "delayed TLS ClientHello must still be intercepted by HTTPProtocolHandler")
 	assert.Equal(t, `<OrderViewRS><OrderID>ORD-DELAYED</OrderID></OrderViewRS>`, string(captured.ResponseBody))
 }
+
+func TestIngressAndEgressAttachIngestionKey(t *testing.T) {
+	const (
+		recordedTraceHex = "f0e1d2c3b4a5968778695a4b3c2d1e0f"
+		replayIDHex      = "aa11bb22cc33dd44"
+		segmentIDHex     = "11aa22bb33cc44dd"
+		expectedKey      = "spk_ws_a_secret"
+	)
+
+	var (
+		mu              sync.Mutex
+		queryAuths      []string
+		servletSaveAuth string
+		reportedAuth    string
+	)
+	reportedDone := make(chan struct{}, 1)
+
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"upstreamSkip":true}`))
+	}))
+	defer upstreamSrv.Close()
+	upstreamDst, err := netip.ParseAddrPort(upstreamSrv.Listener.Addr().String())
+	require.NoError(t, err)
+
+	backendSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/storage/record/query":
+			body, readErr := io.ReadAll(r.Body)
+			assert.NoError(t, readErr)
+			qm := decodePostedMockerForTest(t, body)
+			if qm.CategoryType == CategoryServlet {
+				mu.Lock()
+				servletSaveAuth = r.Header.Get("Authorization")
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/zstd")
+				_, _ = w.Write(EmptyInstanceZstdBytes)
+				return
+			}
+			mu.Lock()
+			queryAuths = append(queryAuths, r.Header.Get("Authorization"))
+			mu.Unlock()
+			sentinel := &SpMocker{
+				CategoryType: CategoryHTTPClient,
+				TargetResponse: &Target{
+					Attributes: map[string]any{
+						AttrSkipMock:   true,
+						AttrRealCallID: "rc-token-1",
+					},
+				},
+			}
+			w.Header().Set("Content-Type", "application/zstd")
+			_, _ = w.Write(zstdCompressForTest(t, sentinel))
+
+		case "/api/storage/replay/realCallResult":
+			mu.Lock()
+			reportedAuth = r.Header.Get("Authorization")
+			mu.Unlock()
+			select {
+			case reportedDone <- struct{}{}:
+			default:
+			}
+			_, _ = w.Write([]byte(`true`))
+
+		case "/api/config/agent/agentStatus":
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer backendSrv.Close()
+
+	lnIngressProbe, err := ListenNonMPTCP(context.Background(), "tcp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	ingressPort := int(extractPortFromAddr(lnIngressProbe.Addr()))
+	_ = lnIngressProbe.Close()
+
+	lnEgressProbe, err := ListenNonMPTCP(context.Background(), "tcp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	egressPort := int(extractPortFromAddr(lnEgressProbe.Addr()))
+	_ = lnEgressProbe.Close()
+
+	var egressAddrAtomic atomic.Value
+	appSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		egressAddr, _ := egressAddrAtomic.Load().(string)
+		outClient := &http.Client{
+			Transport: &http.Transport{
+				DialContext: func(dialCtx context.Context, _, _ string) (net.Conn, error) {
+					var d net.Dialer
+					return d.DialContext(dialCtx, "tcp4", egressAddr)
+				},
+			},
+		}
+		outReq, reqErr := http.NewRequestWithContext(r.Context(), http.MethodPost, "http://upstream.example.local/ndc/skip", bytes.NewReader([]byte(`{}`)))
+		if !assert.NoError(t, reqErr) {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		outReq.Header.Set(HeaderTraceparent, r.Header.Get(HeaderTraceparent))
+		outResp, doErr := outClient.Do(outReq)
+		if !assert.NoError(t, doErr) {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		outBody, _ := io.ReadAll(outResp.Body)
+		_ = outResp.Body.Close()
+		w.WriteHeader(outResp.StatusCode)
+		_, _ = w.Write(outBody)
+	}))
+	defer appSrv.Close()
+	appHostPort := appSrv.Listener.Addr().String()
+
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	cfg.AppID = "travel-ota"
+	cfg.BackendURL = backendSrv.URL
+	cfg.IngestionKey = expectedKey
+	cfg.IngressProxyPort = ingressPort
+	cfg.EgressProxyPort = egressPort
+
+	rt, err := NewRuntime(
+		cfg,
+		WithRuntimeCACertPath(filepath.Join(t.TempDir(), "sp-obi-ca.pem")),
+		WithRuntimeReplayRegistry(NewReplayRegistry(32, time.Minute)),
+		WithRuntimeDataplaneBridge(NewDataplaneBridge(NewWriteContextTracker(32, time.Minute))),
+		WithRuntimeIngressOptions(WithIngressTargetResolver(func(_ net.Conn) (string, error) {
+			return appHostPort, nil
+		})),
+		WithRuntimeEgressTargetResolver(func(_ net.Addr) (EgressTarget, bool) {
+			return EgressTarget{SockCookie: 707, AddrPort: upstreamDst, PID: 707}, true
+		}),
+	)
+	require.NoError(t, err)
+	egressAddrAtomic.Store(fmt.Sprintf("127.0.0.1:%d", egressPort))
+	require.NoError(t, rt.Start(t.Context()))
+	defer func() { _ = rt.Close() }()
+
+	req, err := http.NewRequest(http.MethodPost, "http://"+rt.IngressAddr().String()+"/api/orders", bytes.NewReader([]byte(`{}`)))
+	require.NoError(t, err)
+	req.Header.Set(HeaderScheduleReplay, "true")
+	req.Header.Set(HeaderTracestate, "sp=mode:replay;tid:"+recordedTraceHex+";rid:"+replayIDHex)
+	req.Header.Set(HeaderSegmentID, segmentIDHex)
+
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	_, _ = io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+
+	select {
+	case <-reportedDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for realCallResult report")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.NotEmpty(t, queryAuths)
+	assert.Equal(t, []string{"Bearer " + expectedKey}, queryAuths)
+	assert.Equal(t, "Bearer "+expectedKey, servletSaveAuth)
+	assert.Equal(t, "Bearer "+expectedKey, reportedAuth)
+}

@@ -265,3 +265,64 @@ func TestBackendClientServletSaveRealCallAndAgentStatus(t *testing.T) {
 	assert.Equal(t, http.StatusNotModified, secondStatus.StatusCode)
 	assert.True(t, secondStatus.NotModified)
 }
+
+func TestBackendClientIngestionKeyHeaders(t *testing.T) {
+	var seen []struct {
+		path       string
+		authHeader string
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = append(seen, struct {
+			path       string
+			authHeader string
+		}{
+			path:       r.URL.Path,
+			authHeader: r.Header.Get("Authorization"),
+		})
+		switch r.URL.Path {
+		case EndpointRecordQuery:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(EmptyInstanceZstdBytes)
+		case EndpointReplayRealCallResult:
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := NewBackendClient(srv.URL, WithIngestionKey("spk_test_token"))
+	require.NoError(t, err)
+	defer client.Close()
+
+	ctx := t.Context()
+	meta := sampleSpanMeta()
+	meta.ReplayID = "replay-header-check"
+
+	_, err = client.QueryRecord(ctx, BuildServletMocker(meta, ServletExchange{
+		Method:      http.MethodGet,
+		RequestPath: "/api/test",
+	}), MockStrategyHTTPClient)
+	require.NoError(t, err)
+
+	_, err = client.SaveReplayServletResult(ctx, BuildServletMocker(meta, ServletExchange{
+		Method:      http.MethodGet,
+		RequestPath: "/api/test",
+		StatusCode:  http.StatusOK,
+	}))
+	require.NoError(t, err)
+
+	rc, err := BuildHTTPClientMocker(meta, HTTPClientExchange{
+		Method:        http.MethodGet,
+		OperationName: "/dep",
+		Response:      &HTTPResponseWrapper{Status: http.StatusOK},
+	})
+	require.NoError(t, err)
+	rc.ID = "rc-1"
+	require.NoError(t, client.ReportRealCallResult(ctx, rc))
+
+	require.Len(t, seen, 3)
+	for _, entry := range seen {
+		assert.Equal(t, "Bearer spk_test_token", entry.authHeader, "endpoint=%s", entry.path)
+	}
+}
