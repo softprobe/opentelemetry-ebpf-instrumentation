@@ -48,8 +48,10 @@ func TestPostgresColdReplayParameterDescription(t *testing.T) {
 		sql         string
 		given, want []uint32
 	}{
-		{"unspecified", "SELECT id FROM catalog_items WHERE id = $1", nil, []uint32{0}},
-		{"partial", "SELECT id FROM catalog_items WHERE id = $1 AND code = $2 AND in_stock = $3", []uint32{0, pgOIDText}, []uint32{0, pgOIDText, 0}},
+		{"stmtcache_unspecified", "SELECT id FROM catalog_items WHERE id = $1", nil, []uint32{0}},
+		{"stmtcache_partial", "SELECT id FROM catalog_items WHERE id = $1 AND code = $2 AND in_stock = $3", []uint32{0, pgOIDText}, []uint32{0, pgOIDText, 0}},
+		{"__asyncpg_stmt_1__", "SELECT title FROM catalog_items WHERE code = $1", nil, []uint32{pgOIDText}},
+		{"ordinary", "SELECT id FROM catalog_items WHERE id = $1 AND code = $2", []uint32{pgOIDInt8, 0}, []uint32{pgOIDInt8, pgOIDText}},
 		{"explicit", "SELECT id FROM catalog_items WHERE id = $1", []uint32{pgOIDInt8}, []uint32{pgOIDInt8}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

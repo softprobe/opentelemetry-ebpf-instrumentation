@@ -17,6 +17,8 @@ PostgreSQL, MySQL, Redis, and MongoDB run without host port bindings so the suit
 
 PostgreSQL replay uses strict matching for both simple and extended queries. If a query binds a different ID, Arex requires a recording for that ID. MySQL keeps its existing last-value lookup.
 
+On cold replay, OBI leaves unknown parameter types unspecified for pgx’s default cached statements so Go can bind integers. Other clients, including asyncpg, keep the text fallback to avoid a database lookup for an unknown type.
+
 ## Run the Suite
 
 Make sure OpenSSL, `sp-backend:local`, the `sp` CLI, and an `sp-obi` test image are available on the host.
@@ -37,7 +39,7 @@ Wait for OBI to write the certificate and attach before the first HTTPS request.
 
 ## What the Runner Proves
 
-1. Live recording sends 20 concurrent requests per runtime, totaling 60 requests, through `sp-obi` against live `multilang-postgres`, `multilang-mysql`, and `multilang-redis` containers.
+1. Before opening the recording window, the runner checks that a Python quote and its PostgreSQL and Redis calls share one recorded trace. Live recording then sends 20 concurrent requests per runtime, totaling 60 requests, through `sp-obi` against live `multilang-postgres`, `multilang-mysql`, and `multilang-redis` containers.
 2. Go uses pgx prepared statements for odd IDs and the simple protocol for even IDs. The runner checks the recorded HTTP, database and Redis operations in `multilang-ops.json`.
 3. The runner stops all three data stores and the HTTPS fare service and records `running=false` in `offline-db-stopped.txt`.
 4. `sp replay run --enable-mock --watch` replays the 60 cases in the original processes. The runner reads each plan with `sp replay statistics` and saves the results in `multilang-replay.json`.

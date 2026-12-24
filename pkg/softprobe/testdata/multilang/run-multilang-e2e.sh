@@ -114,6 +114,29 @@ go_ca="$(docker exec multilang-go cat /etc/ssl/certs/sp-obi-ca.pem)"
 timestamp() {
 	python3 -c 'from datetime import datetime, timezone; print(datetime.now(timezone.utc).isoformat(timespec="milliseconds"))'
 }
+# The Python tracer can accept connections before it correlates outgoing calls.
+wait_python_trace() {
+	local trace
+	for _ in {1..3}; do
+		trace="$(openssl rand -hex 16)"
+		curl -fsS --max-time 15 -o /dev/null -H "traceparent: 00-${trace}-$(openssl rand -hex 8)-01" \
+			http://127.0.0.1:28081/api/py/quote/25
+		for _ in {1..10}; do
+			if sp_cli record trace "${trace}" --json | python3 -c '
+import collections, json, sys
+spans = (json.load(sys.stdin).get("data") or {}).get("spans") or []
+categories = collections.Counter(s["category"] for s in spans if s.get("mockerExists"))
+sys.exit(categories != {"Servlet": 1, "Database": 1, "Redis": 4})'; then
+				echo "READY: Python quote and all five dependencies recorded on trace ${trace}"
+				return 0
+			fi
+			sleep 1
+		done
+	done
+	echo "FAIL: Python quote dependencies were not linked to their request" >&2
+	return 1
+}
+wait_python_trace
 RECORD_START_RFC3339="$(timestamp)"
 
 echo "Sending 20 concurrent requests per service (60 total)..."
@@ -159,7 +182,7 @@ wait_app_cases() {
 	local i=0
 	while [ "${i}" -lt 30 ]; do
 		local count
-		count="$(sp_cli record case list --app "${app}" --limit 100 --json 2>/dev/null | python3 -c '
+		count="$(sp_cli record case list --since "${RECORD_START_RFC3339}" --app "${app}" --limit 100 --json 2>/dev/null | python3 -c '
 import json, sys
 try:
     d = json.load(sys.stdin).get("data") or {}
@@ -183,9 +206,9 @@ wait_app_cases "multilang-py" 20
 wait_app_cases "multilang-node" 20
 wait_app_cases "multilang-go" 20
 
-py_cases="$(sp_cli record case list --app multilang-py --limit 100 --json)"
-node_cases="$(sp_cli record case list --app multilang-node --limit 100 --json)"
-go_cases="$(sp_cli record case list --app multilang-go --limit 100 --json)"
+py_cases="$(sp_cli record case list --since "${RECORD_START_RFC3339}" --app multilang-py --limit 100 --json)"
+node_cases="$(sp_cli record case list --since "${RECORD_START_RFC3339}" --app multilang-node --limit 100 --json)"
+go_cases="$(sp_cli record case list --since "${RECORD_START_RFC3339}" --app multilang-go --limit 100 --json)"
 
 py_ops="$(sp_cli record operation list --app multilang-py --json)"
 node_ops="$(sp_cli record operation list --app multilang-node --json)"

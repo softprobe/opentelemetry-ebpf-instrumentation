@@ -1376,14 +1376,24 @@ func parsePostgresParamDesc(payload []byte) []uint32 {
 }
 
 func resolveStatementParamOIDs(st *pgPreparedStmt) []uint32 {
-	count := maxPostgresPlaceholder(st.sql)
-	if count <= len(st.paramOIDs) {
-		return st.paramOIDs
+	count := max(len(st.paramOIDs), maxPostgresPlaceholder(st.sql))
+	if count == 0 {
+		return nil
 	}
-	// Leave unknown OIDs at zero so pgx can encode each argument by its Go type.
-	// Advertising text here prevents pgx from binding integers on a cold replay.
+	// pgx encodes integers by Go type when its statement cache sees an unknown OID.
+	// Other clients such as asyncpg try to look up OID 0 on the offline server.
+	fallback := pgOIDText
+	if strings.HasPrefix(st.name, "stmtcache_") {
+		fallback = 0
+	}
 	out := make([]uint32, count)
-	copy(out, st.paramOIDs)
+	for i := range count {
+		if i < len(st.paramOIDs) && st.paramOIDs[i] != 0 {
+			out[i] = st.paramOIDs[i]
+		} else {
+			out[i] = fallback
+		}
+	}
 	return out
 }
 
