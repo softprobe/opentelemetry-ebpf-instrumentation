@@ -136,8 +136,12 @@ func runWithContextInfo(
 		if err := spRuntime.Start(ctx); err != nil {
 			return fmt.Errorf("starting softprobe runtime: %w", err)
 		}
+		unregisterSoftprobeDetails := health.RegisterDetailsProvider("softprobe", func() any {
+			return spRuntime.Status()
+		})
 		g.Go(func() error {
 			<-ctx.Done()
+			unregisterSoftprobeDetails()
 			return spRuntime.Close()
 		})
 	}

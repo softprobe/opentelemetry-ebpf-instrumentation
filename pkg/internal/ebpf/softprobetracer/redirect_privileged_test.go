@@ -964,5 +964,43 @@ func TestPrivilegedEBPFRedirectAndWriteCorrelation(t *testing.T) {
 		require.NoError(t, tr.UpdateProxyHealth(true))
 		dial(t, true)
 		t.Cleanup(func() { _ = tr.UpdateProxyHealth(true) })
+
+		require.NoError(t, tr.RegisterExcludedPort(uint16(directLn.Addr().(*net.TCPAddr).Port)))
+		dial(t, false)
+	})
+
+	t.Run("AppPortOwnerCleanup", func(t *testing.T) {
+		srvCmd, srvStdin, srvStdout := spawnHelperInCgroup(t, cgFD, "target-app-server", "127.0.0.1:0")
+		srvPID := uint32(srvCmd.Process.Pid)
+		tr.AllowPID(app.PID(srvPID), nsID, nil)
+
+		_, err := io.WriteString(srvStdin, "GO\n")
+		require.NoError(t, err)
+		listenLine, err := srvStdout.ReadString('\n')
+		require.NoError(t, err)
+		portStr := strings.TrimSpace(strings.TrimPrefix(listenLine, "LISTENING:"))
+		appPortInt, err := strconv.Atoi(portStr)
+		require.NoError(t, err)
+		appPort := uint16(appPortInt)
+
+		require.Eventually(t, func() bool {
+			_, ok := tr.LookupRelocatedPort(appPort)
+			return ok
+		}, 2*time.Second, 10*time.Millisecond)
+
+		var ownerVal BpfSpAppPortT
+		require.NoError(t, tr.bpfObjects.SpAppPorts.Lookup(&appPort, &ownerVal))
+		assert.Equal(t, uint32(srvPID), ownerVal.OwnerTgid)
+		assert.Equal(t, appPort, ownerVal.TargetPort)
+
+		tr.BlockPID(app.PID(srvPID), nsID)
+		_, ok := tr.LookupRelocatedPort(appPort)
+		assert.False(t, ok, "BlockPID must remove reported app ports for the exited process")
+
+		hostKey := uint64(srvPID)
+		var one uint8
+		assert.Error(t, tr.bpfObjects.SpTargetPids.Lookup(&hostKey, &one))
+		nsKey := pidKey(nsID, srvPID)
+		assert.Error(t, tr.bpfObjects.SpTargetPids.Lookup(&nsKey, &one))
 	})
 }

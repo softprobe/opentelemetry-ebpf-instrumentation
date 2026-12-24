@@ -273,16 +273,32 @@ func (e *SpanEnricher) EnrichSpan(span *request.Span, traceID [16]byte, spanID [
 }
 
 func (e *SpanEnricher) shouldSampleTrace(traceID [16]byte) bool {
-	rate := e.cfg.RecordRate
-	if rate <= 0 {
+	return ShouldSampleTrace(e.cfg.RecordRate, traceID)
+}
+
+func ShouldSampleTrace(recordRate float64, traceID [16]byte) bool {
+	if recordRate <= 0 {
 		return false
 	}
-	if rate >= 1.0 {
+	if recordRate >= 1.0 {
 		return true
 	}
-	threshold := uint64(rate * float64(math.MaxUint64))
+	threshold := uint64(recordRate * float64(math.MaxUint64))
 	sampleVal := binary.BigEndian.Uint64(traceID[:8])
 	return sampleVal <= threshold
+}
+
+func ShouldCaptureExchange(recordRate float64, traceID [16]byte) bool {
+	if recordRate <= 0 {
+		return false
+	}
+	if recordRate >= 1.0 {
+		return true
+	}
+	if traceID == ([16]byte{}) {
+		return true
+	}
+	return ShouldSampleTrace(recordRate, traceID)
 }
 
 func (e *SpanEnricher) recordRootSegment(traceID [16]byte, spanIDHex string) {

@@ -7,6 +7,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -30,6 +32,7 @@ const (
 	defaultProxyHealthInterval = 500 * time.Millisecond
 	defaultPanicFuseWindow     = 10 * time.Second
 	defaultPanicFuseThreshold  = 5
+	maxUnknownProtocols        = 64
 )
 
 type RuntimeOption func(*Runtime)
@@ -137,17 +140,23 @@ type Runtime struct {
 	dialRaw             func(ctx context.Context, network, address string) (net.Conn, error)
 	log                 *slog.Logger
 
-	mu           sync.Mutex
-	egressLns    []net.Listener
-	activeConns  map[net.Conn]struct{}
-	closing      bool
-	proxyHealthy bool
-	fuseOpen     bool
-	panicTimes   []time.Time
-	wg           sync.WaitGroup
-	stopOnce     sync.Once
-	stopped      chan struct{}
-	wroteCAFile  bool
+	mu                  sync.Mutex
+	egressLns           []net.Listener
+	activeConns         map[net.Conn]struct{}
+	closing             bool
+	proxyHealthy        bool
+	fuseOpen            bool
+	panicTimes          []time.Time
+	failOpenTransitions uint64
+	panicCount          uint64
+	lastHeartbeat       time.Time
+	lastUnhealthyReason string
+	unknownMu           sync.Mutex
+	unknownProtocols    map[string]*UnknownProtocolObservation
+	wg                  sync.WaitGroup
+	stopOnce            sync.Once
+	stopped             chan struct{}
+	wroteCAFile         bool
 }
 
 func NewRuntime(cfg Config, opts ...RuntimeOption) (*Runtime, error) {
@@ -165,6 +174,7 @@ func NewRuntime(cfg Config, opts ...RuntimeOption) (*Runtime, error) {
 		dialRaw:           dialer.DialContext,
 		log:               slog.With("component", "softprobe.Runtime"),
 		activeConns:       make(map[net.Conn]struct{}),
+		unknownProtocols:  make(map[string]*UnknownProtocolObservation),
 		stopped:           make(chan struct{}),
 	}
 	for _, opt := range opts {
@@ -379,6 +389,7 @@ func (r *Runtime) enableProxyHealth() {
 		return
 	}
 	r.proxyHealthy = true
+	r.lastHeartbeat = time.Now()
 	err := r.bridge.ReportProxyHealth(true)
 	r.mu.Unlock()
 	if err != nil {
@@ -392,6 +403,7 @@ func (r *Runtime) reportProxyHealthHeartbeat() {
 		r.mu.Unlock()
 		return
 	}
+	r.lastHeartbeat = time.Now()
 	err := r.bridge.ReportProxyHealth(true)
 	r.mu.Unlock()
 	if err != nil {
@@ -403,6 +415,10 @@ func (r *Runtime) markProxyUnhealthy(reason string, attrs ...any) {
 	r.mu.Lock()
 	changed := r.proxyHealthy
 	r.proxyHealthy = false
+	if changed {
+		r.failOpenTransitions++
+		r.lastUnhealthyReason = reason
+	}
 	err := r.bridge.ReportProxyHealth(false)
 	r.mu.Unlock()
 	if changed {
@@ -438,6 +454,7 @@ func (r *Runtime) recordPanic(component string) {
 	now := time.Now()
 	cutoff := now.Add(-defaultPanicFuseWindow)
 	r.mu.Lock()
+	r.panicCount++
 	kept := r.panicTimes[:0]
 	for _, t := range r.panicTimes {
 		if t.After(cutoff) {
@@ -450,7 +467,11 @@ func (r *Runtime) recordPanic(component string) {
 	var reportErr error
 	if opened {
 		r.fuseOpen = true
+		if r.proxyHealthy {
+			r.failOpenTransitions++
+		}
 		r.proxyHealthy = false
+		r.lastUnhealthyReason = "panic fuse opened"
 		reportErr = r.bridge.ReportProxyHealth(false)
 	}
 	r.mu.Unlock()
@@ -689,6 +710,7 @@ func (r *Runtime) handleEgressConn(ctx context.Context, rawConn net.Conn) {
 		}
 	}
 
+	r.recordUnknownProtocol(target, peek)
 	upConn, err := r.dialRaw(ctx, "tcp", target.AddrPort.String())
 	if err != nil {
 		r.log.Debug("failed dialing original destination for TCP passthrough", "orig_dst", target.AddrPort, "error", err)
@@ -696,6 +718,73 @@ func (r *Runtime) handleEgressConn(ctx context.Context, rawConn net.Conn) {
 	}
 	defer func() { _ = upConn.Close() }()
 	spliceConnections(cc, br, upConn, r.recordPanic)
+}
+
+func (r *Runtime) recordUnknownProtocol(target EgressTarget, peek []byte) {
+	if r.cfg.UnknownProtocolPolicy != UnknownProtocolLog {
+		return
+	}
+	port := uint16(0)
+	destination := ""
+	if target.AddrPort.IsValid() {
+		port = target.AddrPort.Port()
+		destination = target.AddrPort.String()
+	}
+	fingerprint := unknownProtocolFingerprint(peek)
+	key := fmt.Sprintf("%d|%s|%d|%s", target.PID, destination, port, fingerprint)
+	now := time.Now()
+
+	r.unknownMu.Lock()
+	obs, exists := r.unknownProtocols[key]
+	if !exists {
+		if len(r.unknownProtocols) >= maxUnknownProtocols {
+			r.evictOldestUnknownProtocolLocked()
+		}
+		obs = &UnknownProtocolObservation{
+			PID:           target.PID,
+			Destination:   destination,
+			Port:          port,
+			Fingerprint:   fingerprint,
+			PreambleBytes: len(peek),
+			FirstSeen:     now,
+		}
+		r.unknownProtocols[key] = obs
+	}
+	obs.Count++
+	obs.LastSeen = now
+	r.unknownMu.Unlock()
+
+	if !exists {
+		r.log.Info("softprobe unknown egress protocol, passing through",
+			"pid", target.PID,
+			"orig_dst", destination,
+			"port", port,
+			"fingerprint", fingerprint,
+			"preamble_len", len(peek))
+	}
+}
+
+func (r *Runtime) evictOldestUnknownProtocolLocked() {
+	var oldestKey string
+	var oldest time.Time
+	for key, obs := range r.unknownProtocols {
+		if oldestKey == "" || obs.LastSeen.Before(oldest) {
+			oldestKey = key
+			oldest = obs.LastSeen
+		}
+	}
+	if oldestKey != "" {
+		delete(r.unknownProtocols, oldestKey)
+	}
+}
+
+func unknownProtocolFingerprint(peek []byte) string {
+	if len(peek) == 0 {
+		return "empty"
+	}
+	n := min(len(peek), 8)
+	sum := sha256.Sum256(peek[:n])
+	return hex.EncodeToString(sum[:4])
 }
 
 func (r *Runtime) invokeEgressHandler(handler OutgoingProtocolHandler, ctx context.Context, oc OutgoingConnectionContext) (err error) {

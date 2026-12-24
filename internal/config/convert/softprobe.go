@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 
 	"go.opentelemetry.io/obi/internal/config/schema"
@@ -23,6 +24,7 @@ func defaultSoftprobeExtension() *schema.Softprobe {
 		MaxBodyBytes:          softprobe.DefaultMaxBodyBytes,
 		FlushTimeout:          schema.Duration(softprobe.DefaultFlushTimeout),
 		OutputFormat:          softprobe.DefaultOutputFormat,
+		UnknownProtocolPolicy: softprobe.DefaultUnknownProtocolPolicy,
 	}
 }
 
@@ -48,6 +50,8 @@ func softprobeExtension(cfg softprobe.Config) *schema.Softprobe {
 		FlushTimeout:          schema.Duration(cfg.FlushTimeout),
 		OutputDir:             cfg.OutputDir,
 		OutputFormat:          cfg.OutputFormat,
+		UnknownProtocolPolicy: cfg.UnknownProtocolPolicy,
+		ExcludedPorts:         slices.Clone(cfg.ExcludedPorts),
 	}
 }
 
@@ -81,6 +85,8 @@ func applyV2Softprobe(cfg *obi.Config, src *schema.Softprobe, complete bool) err
 		FlushTimeout:          src.FlushTimeout.TimeDuration(),
 		OutputDir:             src.OutputDir,
 		OutputFormat:          src.OutputFormat,
+		UnknownProtocolPolicy: src.UnknownProtocolPolicy,
+		ExcludedPorts:         slices.Clone(src.ExcludedPorts),
 	}
 	if !complete {
 		resolved = resolved.WithDefaults()
@@ -95,6 +101,15 @@ func applyV2Softprobe(cfg *obi.Config, src *schema.Softprobe, complete bool) err
 	resolved.OutputFormat = softprobe.NormalizeOutputFormat(resolved.OutputFormat)
 	if resolved.OutputFormat == "" {
 		resolved.OutputFormat = softprobe.DefaultOutputFormat
+	}
+	resolved.UnknownProtocolPolicy = strings.ToLower(strings.TrimSpace(resolved.UnknownProtocolPolicy))
+	if resolved.UnknownProtocolPolicy == "" {
+		resolved.UnknownProtocolPolicy = softprobe.DefaultUnknownProtocolPolicy
+	}
+	if len(resolved.ExcludedPorts) == 0 {
+		resolved.ExcludedPorts = nil
+	} else {
+		resolved.ExcludedPorts = slices.Clone(resolved.ExcludedPorts)
 	}
 
 	if err := resolved.Validate(); err != nil {

@@ -9,6 +9,8 @@ import (
 	"math"
 	"net/url"
 	"os"
+	"reflect"
+	"slices"
 	"strings"
 	"time"
 )
@@ -23,6 +25,10 @@ const (
 	DefaultOutputFormat          = "yaml"
 	OutputFormatYAML             = "yaml"
 	OutputFormatJSON             = "json"
+	DefaultUnknownProtocolPolicy = "passthrough"
+	UnknownProtocolPassthrough   = "passthrough"
+	UnknownProtocolLog           = "log"
+	MaxExcludedPorts             = 1024
 	EnvIngestionKey              = "SP_INGESTION_KEY"
 )
 
@@ -42,6 +48,8 @@ type Config struct {
 	FlushTimeout          time.Duration
 	OutputDir             string
 	OutputFormat          string
+	UnknownProtocolPolicy string
+	ExcludedPorts         []int
 }
 
 func DefaultConfig() Config {
@@ -51,6 +59,7 @@ func DefaultConfig() Config {
 		MaxBodyBytes:          DefaultMaxBodyBytes,
 		FlushTimeout:          DefaultFlushTimeout,
 		OutputFormat:          DefaultOutputFormat,
+		UnknownProtocolPolicy: DefaultUnknownProtocolPolicy,
 	}
 }
 
@@ -64,6 +73,15 @@ func (c Config) WithDefaults() Config {
 	c.OutputFormat = NormalizeOutputFormat(c.OutputFormat)
 	if c.OutputFormat == "" {
 		c.OutputFormat = DefaultOutputFormat
+	}
+	c.UnknownProtocolPolicy = strings.ToLower(strings.TrimSpace(c.UnknownProtocolPolicy))
+	if c.UnknownProtocolPolicy == "" {
+		c.UnknownProtocolPolicy = DefaultUnknownProtocolPolicy
+	}
+	if len(c.ExcludedPorts) == 0 {
+		c.ExcludedPorts = nil
+	} else {
+		c.ExcludedPorts = slices.Clone(c.ExcludedPorts)
 	}
 	if strings.TrimSpace(c.IngestionKey) == "" {
 		c.IngestionKey = strings.TrimSpace(os.Getenv(EnvIngestionKey))
@@ -99,15 +117,15 @@ func FormatBearerAuthHeader(key string) string {
 }
 
 func (c Config) IsDefault() bool {
-	return c == DefaultConfig()
+	return reflect.DeepEqual(c, DefaultConfig())
 }
 
 func (c Config) Validate() error {
 	if !c.Enabled {
 		return nil
 	}
-	if math.IsNaN(c.RecordRate) || math.IsInf(c.RecordRate, 0) || c.RecordRate < 0 {
-		return fmt.Errorf("softprobe record_rate must be a non-negative finite number, got %v", c.RecordRate)
+	if math.IsNaN(c.RecordRate) || math.IsInf(c.RecordRate, 0) || c.RecordRate < 0 || c.RecordRate > 1 {
+		return fmt.Errorf("softprobe record_rate must be a finite number between 0 and 1, got %v", c.RecordRate)
 	}
 	if c.MaxBodyBytes <= 0 {
 		return fmt.Errorf("softprobe max_body_bytes must be positive, got %d", c.MaxBodyBytes)
@@ -136,7 +154,36 @@ func (c Config) Validate() error {
 	if err := validateOutputFormat(c.OutputFormat); err != nil {
 		return err
 	}
+	if err := validateUnknownProtocolPolicy(c.UnknownProtocolPolicy); err != nil {
+		return err
+	}
+	if err := validateExcludedPorts(c.ExcludedPorts); err != nil {
+		return err
+	}
 	return nil
+}
+
+func validateExcludedPorts(ports []int) error {
+	seen := make(map[int]struct{}, len(ports))
+	for _, port := range ports {
+		if port < 1 || port > 65535 {
+			return fmt.Errorf("softprobe excluded_ports entries must be between 1 and 65535, got %d", port)
+		}
+		seen[port] = struct{}{}
+	}
+	if len(seen) > MaxExcludedPorts {
+		return fmt.Errorf("softprobe excluded_ports must contain at most %d unique ports, got %d", MaxExcludedPorts, len(seen))
+	}
+	return nil
+}
+
+func validateUnknownProtocolPolicy(policy string) error {
+	switch strings.ToLower(strings.TrimSpace(policy)) {
+	case "", UnknownProtocolPassthrough, UnknownProtocolLog:
+		return nil
+	default:
+		return fmt.Errorf("softprobe unknown_protocol_policy must be %q or %q, got %q", UnknownProtocolPassthrough, UnknownProtocolLog, policy)
+	}
 }
 
 func validateOutputFormat(format string) error {

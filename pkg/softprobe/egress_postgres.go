@@ -237,7 +237,7 @@ func (h *PostgresProtocolHandler) handleStartup(ctx context.Context, oc Outgoing
 		}
 	}
 	if !isPostgresStartupPreamble(peek) {
-		return nil
+		return h.passthroughUnhandled(ctx, oc)
 	}
 
 	rawStart := rawConsumedBytes(oc.ClientConn, oc.BufReader)
@@ -304,6 +304,19 @@ func (h *PostgresProtocolHandler) handleStartup(ctx context.Context, oc Outgoing
 			}
 		}
 	}
+}
+
+func (h *PostgresProtocolHandler) passthroughUnhandled(ctx context.Context, oc OutgoingConnectionContext) error {
+	if !oc.OrigDst.IsValid() {
+		return errors.New("missing original destination for postgres passthrough")
+	}
+	upConn, err := h.dialContext(ctx, "tcp", oc.OrigDst.String())
+	if err != nil {
+		return err
+	}
+	defer func() { _ = upConn.Close() }()
+	spliceConnections(oc.ClientConn, oc.BufReader, upConn, nil)
+	return nil
 }
 
 func extractPostgresStartupDB(params []byte) string {
@@ -448,7 +461,8 @@ func (h *PostgresProtocolHandler) handleSimpleQuery(
 			traceID = h.resolvePostForwardTrace(ctx, oc.SockCookie, rawStart, rawEnd)
 		}
 		clientPort := remoteTCPPort(oc.ClientConn)
-		if (traceID != ([16]byte{}) || clientPort != 0) && h.exchangeCache != nil && !isSessionControlSQL(sqlText) {
+		if (traceID != ([16]byte{}) || clientPort != 0) && h.exchangeCache != nil && !isSessionControlSQL(sqlText) &&
+			ShouldCaptureExchange(h.cfg.RecordRate, traceID) {
 			h.exchangeCache.RecordDatabase(traceID, CapturedDatabaseExchange{
 				ClientPort: clientPort,
 				DBName:     state.dbName,
@@ -642,7 +656,7 @@ func (h *PostgresProtocolHandler) forwardExtendedBatchLive(
 			traceID = h.resolvePostForwardTrace(ctx, oc.SockCookie, rawStart, rawEnd)
 		}
 		clientPort := remoteTCPPort(oc.ClientConn)
-		if traceID != ([16]byte{}) || clientPort != 0 {
+		if (traceID != ([16]byte{}) || clientPort != 0) && ShouldCaptureExchange(h.cfg.RecordRate, traceID) {
 			for _, ex := range capturedList {
 				if !isSessionControlSQL(ex.SQL) {
 					ex.ClientPort = clientPort

@@ -97,6 +97,9 @@ func loopbackExcludedPortsFromConfig(cfg softprobe.Config) []uint16 {
 	if p, ok := loopbackEndpointPort(cfg.VectorLogsURL); ok {
 		add(int(p))
 	}
+	for _, port := range cfg.ExcludedPorts {
+		add(port)
+	}
 	return ports
 }
 

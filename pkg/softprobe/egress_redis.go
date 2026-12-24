@@ -111,22 +111,6 @@ func (h *RedisProtocolHandler) Stats() *EgressStats {
 	return h.stats
 }
 
-func (h *RedisProtocolHandler) CanHandle(preamble []byte, origPort uint16) bool {
-	if len(preamble) == 0 {
-		return origPort == 6379
-	}
-	if isTLSClientHello(preamble) {
-		return false
-	}
-	if len(preamble) >= 2 && preamble[0] == '*' && preamble[1] >= '1' && preamble[1] <= '9' {
-		return true
-	}
-	if looksLikeInlineRedisCommand(preamble, origPort == 6379) {
-		return true
-	}
-	return origPort == 6379 && !looksLikeHTTPPreface(preamble)
-}
-
 func looksLikeInlineRedisCommand(preamble []byte, isRedisPort bool) bool {
 	upper := strings.ToUpper(string(preamble))
 	for _, prefix := range []string{
@@ -153,6 +137,22 @@ func looksLikeInlineRedisCommand(preamble []byte, isRedisPort bool) bool {
 		}
 	}
 	if isRedisPort && strings.HasPrefix(upper, "GET ") && !strings.HasPrefix(upper, "GET /") {
+		return true
+	}
+	return false
+}
+
+func (h *RedisProtocolHandler) CanHandle(preamble []byte, origPort uint16) bool {
+	if len(preamble) == 0 {
+		return origPort == 6379
+	}
+	if isTLSClientHello(preamble) {
+		return false
+	}
+	if len(preamble) >= 2 && preamble[0] == '*' && preamble[1] >= '1' && preamble[1] <= '9' {
+		return true
+	}
+	if looksLikeInlineRedisCommand(preamble, origPort == 6379) {
 		return true
 	}
 	return false
@@ -349,7 +349,7 @@ func (h *RedisProtocolHandler) forwardLiveCommand(
 	if !isRedisSessionCommand(cmd) && h.exchangeCache != nil {
 		resolvedTrace := h.resolvePostForwardTrace(ctx, oc.SockCookie, traceID, startOffset, endOffset)
 		clientPort := remoteTCPPort(oc.ClientConn)
-		if resolvedTrace != ([16]byte{}) || clientPort != 0 {
+		if (resolvedTrace != ([16]byte{}) || clientPort != 0) && ShouldCaptureExchange(h.cfg.RecordRate, resolvedTrace) {
 			isReplay := false
 			if h.replayRegistry != nil && resolvedTrace != ([16]byte{}) {
 				_, isReplay = h.replayRegistry.Lookup(resolvedTrace)

@@ -19,4 +19,6 @@ type Softprobe struct {
 	FlushTimeout          Duration `yaml:"flush_timeout"`
 	OutputDir             string   `yaml:"output_dir"`
 	OutputFormat          string   `yaml:"output_format"`
+	UnknownProtocolPolicy string   `yaml:"unknown_protocol_policy"`
+	ExcludedPorts         []int    `yaml:"excluded_ports"`
 }

@@ -83,14 +83,16 @@ type capturedRedisQueue struct {
 }
 
 type HTTPExchangeCache struct {
-	mu            sync.Mutex
-	inFlightDB    atomic.Int32
-	inFlightRedis atomic.Int32
-	entries       *expirable.LRU[httpExchangeKey, *capturedExchangeQueue]
-	db            *expirable.LRU[[16]byte, *capturedDatabaseQueue]
-	dbByPort      *expirable.LRU[uint16, *capturedDatabaseQueue]
-	redis         *expirable.LRU[[16]byte, *capturedRedisQueue]
-	redisByPort   *expirable.LRU[uint16, *capturedRedisQueue]
+	mu             sync.Mutex
+	inFlightDB     atomic.Int32
+	inFlightRedis  atomic.Int32
+	evictions      atomic.Uint64
+	routeOverflows atomic.Uint64
+	entries        *expirable.LRU[httpExchangeKey, *capturedExchangeQueue]
+	db             *expirable.LRU[[16]byte, *capturedDatabaseQueue]
+	dbByPort       *expirable.LRU[uint16, *capturedDatabaseQueue]
+	redis          *expirable.LRU[[16]byte, *capturedRedisQueue]
+	redisByPort    *expirable.LRU[uint16, *capturedRedisQueue]
 }
 
 func NewHTTPExchangeCache(maxEntries int, ttl time.Duration) *HTTPExchangeCache {
@@ -157,10 +159,13 @@ func (c *HTTPExchangeCache) RecordHTTPClient(traceID [16]byte, method, operation
 	if len(q.items) >= maxCapturedExchangesPerRoute {
 		copy(q.items, q.items[1:])
 		q.items[len(q.items)-1] = stored
+		c.routeOverflows.Add(1)
 	} else {
 		q.items = append(q.items, stored)
 	}
-	c.entries.Add(key, q)
+	if c.entries.Add(key, q) {
+		c.evictions.Add(1)
+	}
 }
 
 func (c *HTTPExchangeCache) ConsumeHTTPClient(traceID [16]byte, method, operationName string) (CapturedHTTPClientExchange, bool) {
@@ -181,7 +186,9 @@ func (c *HTTPExchangeCache) ConsumeHTTPClient(traceID [16]byte, method, operatio
 		c.entries.Remove(key)
 	} else {
 		q.items = q.items[1:]
-		c.entries.Add(key, q)
+		if c.entries.Add(key, q) {
+			c.evictions.Add(1)
+		}
 	}
 	return cloneCapturedExchange(first), true
 }
@@ -257,7 +264,7 @@ func remoteTCPPort(conn net.Conn) uint16 {
 	return 0
 }
 
-func appendBoundedDBItem(q *capturedDatabaseQueue, entry *capturedDatabaseItem) *capturedDatabaseQueue {
+func appendBoundedDBItem(c *HTTPExchangeCache, q *capturedDatabaseQueue, entry *capturedDatabaseItem) *capturedDatabaseQueue {
 	if q == nil {
 		q = &capturedDatabaseQueue{items: make([]*capturedDatabaseItem, 0, 4)}
 	}
@@ -267,13 +274,16 @@ func appendBoundedDBItem(q *capturedDatabaseQueue, entry *capturedDatabaseItem) 
 	if len(q.items) >= maxCapturedExchangesPerRoute {
 		copy(q.items, q.items[1:])
 		q.items[len(q.items)-1] = entry
+		if c != nil {
+			c.routeOverflows.Add(1)
+		}
 	} else {
 		q.items = append(q.items, entry)
 	}
 	return q
 }
 
-func appendBoundedRedisItem(q *capturedRedisQueue, entry *capturedRedisItem) *capturedRedisQueue {
+func appendBoundedRedisItem(c *HTTPExchangeCache, q *capturedRedisQueue, entry *capturedRedisItem) *capturedRedisQueue {
 	if q == nil {
 		q = &capturedRedisQueue{items: make([]*capturedRedisItem, 0, 4)}
 	}
@@ -283,6 +293,9 @@ func appendBoundedRedisItem(q *capturedRedisQueue, entry *capturedRedisItem) *ca
 	if len(q.items) >= maxCapturedExchangesPerRoute {
 		copy(q.items, q.items[1:])
 		q.items[len(q.items)-1] = entry
+		if c != nil {
+			c.routeOverflows.Add(1)
+		}
 	} else {
 		q.items = append(q.items, entry)
 	}
@@ -300,11 +313,15 @@ func (c *HTTPExchangeCache) RecordDatabase(traceID [16]byte, ex CapturedDatabase
 
 	if traceID != ([16]byte{}) {
 		q, _ := c.db.Get(traceID)
-		c.db.Add(traceID, appendBoundedDBItem(q, entry))
+		if c.db.Add(traceID, appendBoundedDBItem(c, q, entry)) {
+			c.evictions.Add(1)
+		}
 	}
 	if ex.ClientPort != 0 {
 		pq, _ := c.dbByPort.Get(ex.ClientPort)
-		c.dbByPort.Add(ex.ClientPort, appendBoundedDBItem(pq, entry))
+		if c.dbByPort.Add(ex.ClientPort, appendBoundedDBItem(c, pq, entry)) {
+			c.evictions.Add(1)
+		}
 	}
 }
 
@@ -415,7 +432,9 @@ func (c *HTTPExchangeCache) tryConsumeDatabase(traceID [16]byte, clientPort uint
 				if len(q.items) == 0 {
 					c.db.Remove(traceID)
 				} else {
-					c.db.Add(traceID, q)
+					if c.db.Add(traceID, q) {
+						c.evictions.Add(1)
+					}
 				}
 				return cloneCapturedDatabaseExchange(matched.ex), true
 			}
@@ -436,7 +455,9 @@ func (c *HTTPExchangeCache) tryConsumeDatabase(traceID [16]byte, clientPort uint
 				if len(pq.items) == 0 {
 					c.dbByPort.Remove(clientPort)
 				} else {
-					c.dbByPort.Add(clientPort, pq)
+					if c.dbByPort.Add(clientPort, pq) {
+						c.evictions.Add(1)
+					}
 				}
 				return cloneCapturedDatabaseExchange(matched.ex), true
 			}
@@ -457,11 +478,15 @@ func (c *HTTPExchangeCache) RecordRedis(traceID [16]byte, ex CapturedRedisExchan
 
 	if traceID != ([16]byte{}) {
 		q, _ := c.redis.Get(traceID)
-		c.redis.Add(traceID, appendBoundedRedisItem(q, entry))
+		if c.redis.Add(traceID, appendBoundedRedisItem(c, q, entry)) {
+			c.evictions.Add(1)
+		}
 	}
 	if ex.ClientPort != 0 {
 		pq, _ := c.redisByPort.Get(ex.ClientPort)
-		c.redisByPort.Add(ex.ClientPort, appendBoundedRedisItem(pq, entry))
+		if c.redisByPort.Add(ex.ClientPort, appendBoundedRedisItem(c, pq, entry)) {
+			c.evictions.Add(1)
+		}
 	}
 }
 
@@ -527,7 +552,9 @@ func (c *HTTPExchangeCache) tryConsumeRedis(traceID [16]byte, clientPort uint16,
 				if len(q.items) == 0 {
 					c.redis.Remove(traceID)
 				} else {
-					c.redis.Add(traceID, q)
+					if c.redis.Add(traceID, q) {
+						c.evictions.Add(1)
+					}
 				}
 				return cloneCapturedRedisExchange(matched.ex), true
 			}
@@ -548,7 +575,9 @@ func (c *HTTPExchangeCache) tryConsumeRedis(traceID [16]byte, clientPort uint16,
 				if len(pq.items) == 0 {
 					c.redisByPort.Remove(clientPort)
 				} else {
-					c.redisByPort.Add(clientPort, pq)
+					if c.redisByPort.Add(clientPort, pq) {
+						c.evictions.Add(1)
+					}
 				}
 				return cloneCapturedRedisExchange(matched.ex), true
 			}
@@ -876,6 +905,20 @@ func (b *DataplaneBridge) LookupEgressTarget(remoteAddr net.Addr) (EgressTarget,
 		return EgressTarget{}, false
 	}
 	return dp.LookupEgressTarget(remoteAddr)
+}
+
+func (c *HTTPExchangeCache) Evictions() uint64 {
+	if c == nil {
+		return 0
+	}
+	return c.evictions.Load()
+}
+
+func (c *HTTPExchangeCache) RouteOverflows() uint64 {
+	if c == nil {
+		return 0
+	}
+	return c.routeOverflows.Load()
 }
 
 func ListenNonMPTCP(ctx context.Context, network, address string) (net.Listener, error) {

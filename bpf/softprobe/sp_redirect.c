@@ -32,6 +32,7 @@ volatile const u16 sp_ingress_proxy_port = 0;
 volatile const u16 sp_egress_proxy_port = 0;
 
 #define SP_PROXY_HEALTH_TIMEOUT_NS (3ULL * 1000000000ULL)
+#define SP_BYPASS_TTL_NS (120ULL * 1000000000ULL)
 
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
@@ -53,7 +54,7 @@ struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __type(key, u16);
     __type(value, u8);
-    __uint(max_entries, 256);
+    __uint(max_entries, 2048);
     __uint(pinning, OBI_PIN_INTERNAL);
 } sp_excluded_ports SEC(".maps");
 
@@ -76,7 +77,7 @@ struct {
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __type(key, u16);
-    __type(value, u16);
+    __type(value, sp_app_port_t);
     __uint(max_entries, 1024);
     __uint(pinning, OBI_PIN_INTERNAL);
 } sp_app_ports SEC(".maps");
@@ -92,7 +93,7 @@ struct {
 struct {
     __uint(type, BPF_MAP_TYPE_LRU_HASH);
     __type(key, sp_bypass_key_t);
-    __type(value, u8);
+    __type(value, u64);
     __uint(max_entries, 16384);
     __uint(pinning, OBI_PIN_INTERNAL);
 } sp_obi_bypass_ports SEC(".maps");
@@ -195,6 +196,15 @@ static __always_inline bool sp_port_excluded(u16 dport) {
         return true;
     }
     return bpf_map_lookup_elem(&sp_excluded_ports, &dport) != NULL;
+}
+
+static __always_inline bool sp_bypass_valid(const sp_bypass_key_t *key) {
+    const u64 *ts = bpf_map_lookup_elem(&sp_obi_bypass_ports, key);
+    if (!ts || *ts == 0) {
+        return false;
+    }
+    const u64 now = bpf_ktime_get_ns();
+    return now >= *ts && now - *ts <= SP_BYPASS_TTL_NS;
 }
 
 static __always_inline bool sp_proxy_ready(void) {
@@ -413,7 +423,11 @@ static __always_inline void sp_record_bound_port(struct bpf_sock *ctx) {
         return;
     }
 
-    bpf_map_update_elem(&sp_app_ports, &lport, &lport, BPF_ANY);
+    sp_app_port_t port = {
+        .target_port = lport,
+        .owner_tgid = BPF_CORE_READ(task, tgid),
+    };
+    bpf_map_update_elem(&sp_app_ports, &lport, &port, BPF_ANY);
 }
 
 SEC("cgroup/post_bind4")
@@ -441,8 +455,8 @@ int sp_sockops(struct bpf_sock_ops *skops) {
         if (sp_is_obi_self_task(task)) {
             if (lport != 0 && rport != 0 && bpf_map_lookup_elem(&sp_app_ports, &rport) != NULL) {
                 sp_bypass_key_t bkey = {.client_port = lport, .target_port = rport};
-                u8 one = 1;
-                bpf_map_update_elem(&sp_obi_bypass_ports, &bkey, &one, BPF_ANY);
+                u64 now = bpf_ktime_get_ns();
+                bpf_map_update_elem(&sp_obi_bypass_ports, &bkey, &now, BPF_ANY);
             }
             return 1;
         }
@@ -488,7 +502,7 @@ int sp_sk_lookup(struct bpf_sk_lookup *ctx) {
 
     const u16 rport = bpf_ntohs(ctx->remote_port);
     sp_bypass_key_t bkey = {.client_port = rport, .target_port = lport};
-    if (bpf_map_lookup_elem(&sp_obi_bypass_ports, &bkey) != NULL) {
+    if (sp_bypass_valid(&bkey)) {
         return SK_PASS;
     }
     if (!sp_proxy_ready()) {
@@ -526,8 +540,8 @@ int BPF_KPROBE_GUARDED(sp_kprobe_tcp_connect, struct sock *sk) {
         // runs outside the target cgroup.
         if (sport != 0 && dport != 0 && bpf_map_lookup_elem(&sp_app_ports, &dport) != NULL) {
             sp_bypass_key_t bkey = {.client_port = sport, .target_port = dport};
-            u8 one = 1;
-            bpf_map_update_elem(&sp_obi_bypass_ports, &bkey, &one, BPF_ANY);
+            u64 now = bpf_ktime_get_ns();
+            bpf_map_update_elem(&sp_obi_bypass_ports, &bkey, &now, BPF_ANY);
         }
         return 0;
     }

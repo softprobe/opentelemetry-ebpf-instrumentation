@@ -40,11 +40,23 @@ func WithFileFlushInterval(d time.Duration) FileExporterOption {
 	}
 }
 
+func WithFileQueueSize(size int) FileExporterOption {
+	return func(f *FileExporter) {
+		if size > 0 {
+			f.queueSize = size
+		}
+	}
+}
+
+var mockersDroppedTotal atomic.Uint64
+
 type FileExporter struct {
 	dir           string
 	format        string
 	ch            chan *SpMocker
+	queueSize     int
 	flushInterval time.Duration
+	dropped       atomic.Uint64
 	log           *slog.Logger
 
 	mu      sync.RWMutex
@@ -72,7 +84,7 @@ func NewFileExporter(dir, format string, opts ...FileExporterOption) *FileExport
 	f := &FileExporter{
 		dir:           dir,
 		format:        format,
-		ch:            make(chan *SpMocker, defaultFileQueueSize),
+		queueSize:     defaultFileQueueSize,
 		flushInterval: defaultFileFlushInterval,
 		log:           slog.With("component", "softprobe.FileExporter"),
 		done:          make(chan struct{}),
@@ -82,6 +94,7 @@ func NewFileExporter(dir, format string, opts ...FileExporterOption) *FileExport
 			opt(f)
 		}
 	}
+	f.ch = make(chan *SpMocker, f.queueSize)
 	go f.run()
 	return f
 }
@@ -93,6 +106,7 @@ func (f *FileExporter) Enqueue(m *SpMocker) bool {
 	f.mu.RLock()
 	defer f.mu.RUnlock()
 	if f.closed {
+		f.recordDrop()
 		return false
 	}
 	f.pending.Add(1)
@@ -101,8 +115,24 @@ func (f *FileExporter) Enqueue(m *SpMocker) bool {
 		return true
 	default:
 		f.pending.Add(-1)
+		f.recordDrop()
 		return false
 	}
+}
+
+func (f *FileExporter) recordDrop() {
+	f.dropped.Add(1)
+	total := mockersDroppedTotal.Add(1)
+	if total == 1 {
+		f.log.Warn("softprobe test-set queue is full or closed; dropping mockers")
+	}
+}
+
+func (f *FileExporter) Dropped() uint64 {
+	if f == nil {
+		return 0
+	}
+	return f.dropped.Load()
 }
 
 func (f *FileExporter) Drain(ctx context.Context) (int, error) {

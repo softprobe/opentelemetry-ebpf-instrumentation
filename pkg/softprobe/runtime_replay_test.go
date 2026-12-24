@@ -1385,7 +1385,7 @@ func TestHTTPHandleTLSConnectionCorrelatesCoalescedFirstRequest(t *testing.T) {
 	const cookie = uint64(0xabcdef12)
 
 	handler := NewHTTPProtocolHandler(
-		Config{},
+		Config{RecordRate: 1.0},
 		ca,
 		registry,
 		tracker,

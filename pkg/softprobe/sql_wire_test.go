@@ -367,6 +367,7 @@ func TestPostgresSimpleAndExtendedOfflineReplay(t *testing.T) {
 
 	rt, err := NewRuntime(Config{
 		Enabled:         true,
+		RecordRate:      1.0,
 		AppID:           "pg-svc",
 		BackendURL:      backendSrv.URL,
 		EgressProxyPort: 0,
@@ -565,6 +566,7 @@ func TestPostgresMustMockBlocksZeroUpstreamDial(t *testing.T) {
 	var dialAttempts atomic.Int32
 	rt, err := NewRuntime(Config{
 		Enabled:         true,
+		RecordRate:      1.0,
 		AppID:           "pg-svc",
 		BackendURL:      backendSrv.URL,
 		EgressProxyPort: reserveFreePort(t),
@@ -811,6 +813,7 @@ func TestMySQLServerFirstAndPreparedOfflineReplay(t *testing.T) {
 
 	rt, err := NewRuntime(Config{
 		Enabled:         true,
+		RecordRate:      1.0,
 		AppID:           "mysql-svc",
 		BackendURL:      backendSrv.URL,
 		EgressProxyPort: reserveFreePort(t),
@@ -995,6 +998,7 @@ func TestMySQLMustMockBlocksZeroUpstreamDial(t *testing.T) {
 	var dialAttempts atomic.Int32
 	rt, err := NewRuntime(Config{
 		Enabled:         true,
+		RecordRate:      1.0,
 		AppID:           "mysql-svc",
 		BackendURL:      backendSrv.URL,
 		EgressProxyPort: reserveFreePort(t),
@@ -1135,6 +1139,7 @@ func TestRedisRESP2RESP3AndPooledOfflineReplay(t *testing.T) {
 
 	rt, err := NewRuntime(Config{
 		Enabled:         true,
+		RecordRate:      1.0,
 		AppID:           "redis-svc",
 		BackendURL:      backendSrv.URL,
 		EgressProxyPort: reserveFreePort(t),
@@ -1333,6 +1338,7 @@ func TestRedisMustMockBlocksZeroUpstreamDial(t *testing.T) {
 	var dialAttempts atomic.Int32
 	rt, err := NewRuntime(Config{
 		Enabled:         true,
+		RecordRate:      1.0,
 		AppID:           "redis-svc",
 		BackendURL:      backendSrv.URL,
 		EgressProxyPort: reserveFreePort(t),

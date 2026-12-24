@@ -46,6 +46,32 @@ func TestServeHTTPAdvancesTime(t *testing.T) {
 	assert.GreaterOrEqual(t, r2.ProcessUptimeNs, r1.ProcessUptimeNs)
 }
 
+func TestServeHTTPIncludesRegisteredDetails(t *testing.T) {
+	unregister := RegisterDetailsProvider("softprobe", func() any {
+		return map[string]any{"proxy_healthy": true}
+	})
+	defer unregister()
+
+	rr := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, path, nil)
+	(&endpoint{start: time.Now()}).ServeHTTP(rr, req)
+	require.Equal(t, http.StatusOK, rr.Code)
+
+	var body map[string]any
+	require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &body))
+	softprobe, ok := body["softprobe"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, true, softprobe["proxy_healthy"])
+
+	unregister()
+	rr = httptest.NewRecorder()
+	(&endpoint{start: time.Now()}).ServeHTTP(rr, req)
+	body = nil
+	require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &body))
+	_, exists := body["softprobe"]
+	assert.False(t, exists)
+}
+
 func TestTCPListenAddr(t *testing.T) {
 	tests := map[string]struct {
 		address string

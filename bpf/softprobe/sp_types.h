@@ -28,6 +28,12 @@ typedef struct sp_proxy_state {
     u64 heartbeat_ns;
 } sp_proxy_state_t;
 
+typedef struct sp_app_port {
+    u16 target_port;
+    u16 _pad;
+    u32 owner_tgid;
+} sp_app_port_t;
+
 typedef struct sp_write_ctx_event {
     u64 sock_cookie;
     u64 byte_offset;

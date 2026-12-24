@@ -2652,8 +2652,9 @@
         "record_rate": {
           "type": "number",
           "minimum": 0,
+          "maximum": 1,
           "default": 1,
-          "description": "Recording rate multiplier or limit."
+          "description": "Recording sampling rate between 0 (disabled) and 1 (all traces)."
         },
         "exclude_error_responses": {
           "type": "boolean",
@@ -2700,6 +2701,23 @@
           "enum": ["yaml", "json"],
           "default": "yaml",
           "description": "Serialization format for locally exported Softprobe test cases."
+        },
+        "unknown_protocol_policy": {
+          "type": "string",
+          "enum": ["passthrough", "log"],
+          "default": "passthrough",
+          "description": "Policy for egress protocols without a Softprobe handler. Traffic always passes through; log records bounded, redacted discovery metadata once per destination."
+        },
+        "excluded_ports": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 65535
+          },
+          "maxItems": 1024,
+          "default": [],
+          "description": "Additional destination ports excluded from Softprobe interception in addition to proxy and loopback control-plane ports."
         }
       }
     }

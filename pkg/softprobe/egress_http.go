@@ -345,6 +345,34 @@ func (h *HTTPProtocolHandler) serveHTTP1Loop(
 			return nil
 		}
 
+		if !h.hasActiveReplaySessions() {
+			resp, reqCapture, respCapture, fwdErr := h.forwardLiveRequestStreaming(ctx, req, oc.OrigDst, isTLS, sni)
+			if fwdErr != nil {
+				if req.Body != nil {
+					_ = req.Body.Close()
+				}
+				errResp := synthesizeErrorResponse(req, "UPSTREAM_ERROR", fwdErr.Error())
+				normalizeHTTP1WireResponse(req, errResp)
+				_ = errResp.Write(rwConn)
+				return fwdErr
+			}
+			normalizeHTTP1WireResponse(req, resp)
+			writeErr := resp.Write(rwConn)
+			if resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+			if req.Body != nil {
+				_ = req.Body.Close()
+			}
+			rawEnd := rawConsumedBytes(oc.ClientConn, rawPrebuf)
+			prevRawOffset = rawEnd
+			h.recordStreamedLiveExchange(ctx, req, oc, rawStart, rawEnd, reqCapture.Bytes(), resp, respCapture.Bytes())
+			if writeErr != nil || req.Close || resp.Close {
+				return writeErr
+			}
+			continue
+		}
+
 		reqBody, bodyErr := readFullBody(req.Body)
 		_ = req.Body.Close()
 		if bodyErr != nil {
@@ -410,7 +438,17 @@ func (h *HTTPProtocolHandler) serveHTTP2Connection(
 		}
 		offsetMu.Unlock()
 
-		resp, _, mediateErr := h.mediateRequest(req.Context(), req, reqBody, oc, isTLS, sni, rawStart, rawEnd)
+		var (
+			resp        *http.Response
+			respCapture *boundedCapture
+			mediateErr  error
+		)
+		if !h.hasActiveReplaySessions() {
+			resp, respCapture, mediateErr = h.forwardLiveBufferedStreamingResponse(
+				req.Context(), req, reqBody, oc.OrigDst, isTLS, sni)
+		} else {
+			resp, _, mediateErr = h.mediateRequest(req.Context(), req, reqBody, oc, isTLS, sni, rawStart, rawEnd)
+		}
 		if mediateErr != nil {
 			resp = synthesizeErrorResponse(req, "UPSTREAM_ERROR", mediateErr.Error())
 		}
@@ -429,8 +467,12 @@ func (h *HTTPProtocolHandler) serveHTTP2Connection(
 			}
 		}
 		w.WriteHeader(resp.StatusCode)
+		var copyErr error
 		if resp.Body != nil {
-			_, _ = io.Copy(w, resp.Body)
+			_, copyErr = io.Copy(w, resp.Body)
+		}
+		if respCapture != nil && copyErr == nil {
+			h.recordStreamedLiveExchange(req.Context(), req, oc, rawStart, rawEnd, reqBody, resp, respCapture.Bytes())
 		}
 	})
 
@@ -554,6 +596,9 @@ func (h *HTTPProtocolHandler) recordLiveExchange(
 	wireRespBody []byte,
 ) {
 	if h.exchangeCache == nil || traceID == ([16]byte{}) || req == nil || resp == nil {
+		return
+	}
+	if !ShouldCaptureExchange(h.cfg.RecordRate, traceID) {
 		return
 	}
 	if h.replayRegistry != nil {
@@ -920,30 +965,10 @@ func (h *HTTPProtocolHandler) forwardLiveRequestWithBody(
 	}
 	h.stats.LiveForwards.Add(1)
 
-	scheme := "http"
-	if isTLS {
-		scheme = "https"
+	fullURL, targetAuthority, serverName, err := liveForwardURL(req, origDst, isTLS, sni)
+	if err != nil {
+		return nil, nil, err
 	}
-
-	serverName := sni
-	if serverName == "" && req.Host != "" {
-		serverName = normalizeCertHost(req.Host)
-	}
-
-	targetAuthority := req.Host
-	if targetAuthority == "" {
-		if serverName != "" {
-			targetAuthority = net.JoinHostPort(serverName, strconv.Itoa(int(origDst.Port())))
-		} else {
-			targetAuthority = origDst.String()
-		}
-	}
-
-	reqURI := "/"
-	if req.URL != nil && req.URL.RequestURI() != "" {
-		reqURI = req.URL.RequestURI()
-	}
-	fullURL := scheme + "://" + targetAuthority + reqURI
 
 	fwdCtx, cancel := context.WithTimeout(ctx, defaultUpstreamTimeout)
 	outReq, err := http.NewRequestWithContext(fwdCtx, req.Method, fullURL, bytes.NewReader(rawReqBody))
@@ -975,6 +1000,36 @@ func (h *HTTPProtocolHandler) forwardLiveRequestWithBody(
 	resp.Header.Set("Content-Length", strconv.Itoa(len(bodyBytes)))
 	resp.Body = io.NopCloser(bytes.NewReader(bodyBytes))
 	return resp, bodyBytes, nil
+}
+
+func liveForwardURL(req *http.Request, origDst netip.AddrPort, isTLS bool, sni string) (fullURL, targetAuthority, serverName string, err error) {
+	if !origDst.IsValid() {
+		return "", "", "", errors.New("missing original destination for outbound HTTP call")
+	}
+	scheme := "http"
+	if isTLS {
+		scheme = "https"
+	}
+
+	serverName = sni
+	if serverName == "" && req.Host != "" {
+		serverName = normalizeCertHost(req.Host)
+	}
+
+	targetAuthority = req.Host
+	if targetAuthority == "" {
+		if serverName != "" {
+			targetAuthority = net.JoinHostPort(serverName, strconv.Itoa(int(origDst.Port())))
+		} else {
+			targetAuthority = origDst.String()
+		}
+	}
+
+	reqURI := "/"
+	if req.URL != nil && req.URL.RequestURI() != "" {
+		reqURI = req.URL.RequestURI()
+	}
+	return scheme + "://" + targetAuthority + reqURI, targetAuthority, serverName, nil
 }
 
 func (h *HTTPProtocolHandler) transportFor(origDst netip.AddrPort, useTLS bool, serverName string) *http.Transport {

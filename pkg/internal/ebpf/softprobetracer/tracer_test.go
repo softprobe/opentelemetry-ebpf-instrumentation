@@ -6,11 +6,13 @@ package softprobetracer // import "go.opentelemetry.io/obi/pkg/internal/ebpf/sof
 import (
 	"net"
 	"net/netip"
+	"os"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"go.opentelemetry.io/obi/pkg/appolly/app"
 	"go.opentelemetry.io/obi/pkg/obi"
 	"go.opentelemetry.io/obi/pkg/softprobe"
 )
@@ -104,4 +106,81 @@ func TestTracerLifecycleAndPortRegistration(t *testing.T) {
 	require.NoError(t, tr.UnregisterAppPort(8080))
 	_, ok = tr.LookupRelocatedPort(8080)
 	assert.False(t, ok)
+}
+
+func TestLoopbackExcludedPortsFromConfigMergesExplicitPorts(t *testing.T) {
+	ports := loopbackExcludedPortsFromConfig(softprobe.Config{
+		IngressProxyPort: 15080,
+		EgressProxyPort:  15081,
+		BackendURL:       "http://127.0.0.1:18090",
+		VectorLogsURL:    "http://localhost:8686/v1/logs",
+		ExcludedPorts:    []int{9000, 15080, 9000, 9001},
+	})
+	assert.ElementsMatch(t, []uint16{15080, 15081, 18090, 8686, 9000, 9001}, ports)
+}
+
+func TestTracerAppPortOwnersAndBlockPIDCleanup(t *testing.T) {
+	cfg := &obi.Config{}
+	cfg.Softprobe = softprobe.Config{Enabled: true, EgressProxyPort: 15081}
+	tr := New(cfg, nil, nil)
+	if tr == nil {
+		t.Skip("tracer stubbed on non-linux platform")
+	}
+	defer func() { _ = tr.Close() }()
+
+	require.NoError(t, tr.registerAppPortForPID(8080, 100))
+	require.NoError(t, tr.registerAppPortForPID(8080, 200))
+	tr.BlockPID(app.PID(100), 0)
+	_, ok := tr.LookupRelocatedPort(8080)
+	require.True(t, ok, "shared app port must survive while another owner is alive")
+
+	tr.BlockPID(app.PID(200), 0)
+	_, ok = tr.LookupRelocatedPort(8080)
+	assert.False(t, ok, "app port must be removed when the last owner exits")
+
+	tr.AllowPID(app.PID(1234), 55, nil)
+	tr.AllowPID(app.PID(1234), 55, nil)
+	tr.pidsMu.Lock()
+	keys := append([]uint64(nil), tr.pidKeys[1234]...)
+	tr.pidsMu.Unlock()
+	require.NotEmpty(t, keys)
+
+	tr.BlockPID(app.PID(1234), 55)
+	tr.pidsMu.Lock()
+	_, exists := tr.pidKeys[1234]
+	live := len(tr.liveKeys)
+	tr.pidsMu.Unlock()
+	assert.False(t, exists)
+	assert.Zero(t, live)
+}
+
+func TestTracerReconcileStalePIDs(t *testing.T) {
+	cfg := &obi.Config{}
+	cfg.Softprobe = softprobe.Config{Enabled: true}
+	tr := New(cfg, nil, nil)
+	if tr == nil {
+		t.Skip("tracer stubbed on non-linux platform")
+	}
+	defer func() { _ = tr.Close() }()
+
+	orig := spInHostPIDNamespace
+	t.Cleanup(func() { spInHostPIDNamespace = orig })
+
+	missing := app.PID(2147483647)
+	self := app.PID(os.Getpid())
+	tr.pidKeys[missing] = []uint64{uint64(missing)}
+	tr.pidKeys[self] = []uint64{uint64(self)}
+
+	spInHostPIDNamespace = func() bool { return false }
+	assert.Zero(t, tr.reconcileStalePIDs())
+
+	spInHostPIDNamespace = func() bool { return true }
+	assert.Equal(t, 1, tr.reconcileStalePIDs())
+
+	tr.pidsMu.Lock()
+	_, missingStill := tr.pidKeys[missing]
+	_, selfStill := tr.pidKeys[self]
+	tr.pidsMu.Unlock()
+	assert.False(t, missingStill)
+	assert.True(t, selfStill)
 }

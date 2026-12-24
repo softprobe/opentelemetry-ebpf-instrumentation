@@ -165,6 +165,12 @@ func main() {
 		slog.Warn("Required system capabilities not present, OpenTelemetry eBPF Instrumentation may malfunction", "error", err)
 	}
 
+	if config.Softprobe.Enabled {
+		if softprobePreflightFailed(config) {
+			os.Exit(-1)
+		}
+	}
+
 	if config.ProfilePort != 0 {
 		go func() {
 			slog.Info("starting PProf HTTP listener", "port", config.ProfilePort)
@@ -214,4 +220,35 @@ func withRecordTimer(parent context.Context, d time.Duration) (context.Context, 
 		return context.WithCancel(parent)
 	}
 	return context.WithTimeout(parent, d)
+}
+
+func softprobePreflightFailed(config *obi.Config) bool {
+	blocking := false
+	for _, diag := range obi.CheckSoftprobePreflight(config) {
+		attrs := []any{"check", diag.Check, "status", diag.Status, "message", diag.Message}
+		if diag.Hint != "" {
+			attrs = append(attrs, "hint", diag.Hint)
+		}
+		switch diag.Status {
+		case obi.SoftprobeDiagnosticError:
+			if diag.Blocking {
+				blocking = true
+			}
+			slog.Error("softprobe preflight check failed", attrs...)
+		case obi.SoftprobeDiagnosticWarning:
+			slog.Warn("softprobe preflight check warning", attrs...)
+		default:
+			slog.Debug("softprobe preflight check passed", attrs...)
+		}
+	}
+	if !blocking {
+		return false
+	}
+	if config.EnforceSysCaps {
+		slog.Error("can't start OpenTelemetry eBPF Instrumentation", "error", "softprobe preflight failed")
+		return true
+	}
+	slog.Warn("softprobe preflight failed; disabling softprobe data plane and continuing in fail-open mode")
+	config.Softprobe.Enabled = false
+	return false
 }

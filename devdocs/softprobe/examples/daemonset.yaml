@@ -1,0 +1,82 @@
+# Example Softprobe OBI DaemonSet (illustrative).
+# Adjust image, config, cgroup path and target process rules for your cluster.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: softprobe-obi
+  namespace: observability
+spec:
+  selector:
+    matchLabels:
+      app: softprobe-obi
+  template:
+    metadata:
+      labels:
+        app: softprobe-obi
+    spec:
+      hostPID: true
+      tolerations:
+        - operator: Exists
+      containers:
+        - name: obi
+          image: ghcr.io/softprobe/sp-obi:latest
+          securityContext:
+            privileged: true
+          args:
+            - -config
+            - /etc/obi/config.yaml
+          volumeMounts:
+            - name: obi-config
+              mountPath: /etc/obi
+              readOnly: true
+            - name: host-cgroup
+              mountPath: /host/sys/fs/cgroup
+              readOnly: false
+            - name: btf
+              mountPath: /sys/kernel/btf
+              readOnly: true
+          # Expose health_check (v1 config / OTEL_EBPF_HEALTH_CHECK_PORT) and
+          # point liveness/readiness probes at /healthz when enabled.
+      volumes:
+        - name: obi-config
+          configMap:
+            name: softprobe-obi-config
+        - name: host-cgroup
+          hostPath:
+            path: /sys/fs/cgroup
+            type: Directory
+        - name: btf
+          hostPath:
+            path: /sys/kernel/btf
+            type: Directory
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: softprobe-obi-config
+  namespace: observability
+data:
+  config.yaml: |
+    file_format: "1.0"
+    extensions:
+      obi:
+        version: "2.0"
+        capture:
+          policy:
+            default_action: exclude
+          rules:
+            - action: include
+              match:
+                process:
+                  exe_path_glob: ["/app/*"]
+          engine:
+            cgroup_filesystem:
+              path: /host/sys/fs/cgroup
+        softprobe:
+          enabled: true
+          app_id: my-service
+          backend_url: http://sp-backend:8090
+          unknown_protocol_policy: log
+        daemon:
+          logging:
+            debug_trace_output: text

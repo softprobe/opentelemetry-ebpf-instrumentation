@@ -550,7 +550,8 @@ func (h *MySQLProtocolHandler) handleComQuery(
 			traceID = h.resolvePostForwardTrace(ctx, oc.SockCookie, rawStart, rawEnd)
 		}
 		clientPort := remoteTCPPort(oc.ClientConn)
-		if (traceID != ([16]byte{}) || clientPort != 0) && h.exchangeCache != nil && !isSessionControlSQL(sqlText) {
+		if (traceID != ([16]byte{}) || clientPort != 0) && h.exchangeCache != nil && !isSessionControlSQL(sqlText) &&
+			ShouldCaptureExchange(h.cfg.RecordRate, traceID) {
 			h.exchangeCache.RecordDatabase(traceID, CapturedDatabaseExchange{
 				ClientPort: clientPort,
 				DBName:     state.dbName,
@@ -755,7 +756,8 @@ func (h *MySQLProtocolHandler) handleStmtExecute(
 				traceID = h.resolvePostForwardTrace(ctx, oc.SockCookie, rawStart, rawEnd)
 			}
 			clientPort := remoteTCPPort(oc.ClientConn)
-			if (traceID != ([16]byte{}) || clientPort != 0) && h.exchangeCache != nil && !isSessionControlSQL(st.sql) {
+			if (traceID != ([16]byte{}) || clientPort != 0) && h.exchangeCache != nil && !isSessionControlSQL(st.sql) &&
+				ShouldCaptureExchange(h.cfg.RecordRate, traceID) {
 				h.exchangeCache.RecordDatabase(traceID, CapturedDatabaseExchange{
 					ClientPort: clientPort,
 					DBName:     state.dbName,

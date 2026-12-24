@@ -42,12 +42,13 @@ import (
 	"go.opentelemetry.io/obi/pkg/softprobe"
 )
 
-//go:generate $BPF2GO -cc $BPF_CLANG -cflags $BPF_CFLAGS -type sp_orig_dst_t -type sp_tuple_key_t -type sp_bypass_key_t -type sp_proxy_state_t -type sp_write_ctx_event_t -type trace_key_t -type tp_info_pid_t -target $BPF_TARGETS Bpf ../../../../bpf/softprobe/sp_redirect.c -- -I../../../../bpf
+//go:generate $BPF2GO -cc $BPF_CLANG -cflags $BPF_CFLAGS -type sp_orig_dst_t -type sp_tuple_key_t -type sp_bypass_key_t -type sp_app_port_t -type sp_proxy_state_t -type sp_write_ctx_event_t -type trace_key_t -type tp_info_pid_t -target $BPF_TARGETS Bpf ../../../../bpf/softprobe/sp_redirect.c -- -I../../../../bpf
 
 const (
-	cgroupFSRoot   = "/sys/fs/cgroup"
-	cgroupV2Hybrid = "/sys/fs/cgroup/unified"
-	cgroup2Magic   = 0x63677270
+	cgroupFSRoot         = "/sys/fs/cgroup"
+	cgroupV2Hybrid       = "/sys/fs/cgroup/unified"
+	cgroup2Magic         = 0x63677270
+	pidReconcileInterval = 30 * time.Second
 )
 
 type Tracer struct {
@@ -71,6 +72,7 @@ type Tracer struct {
 
 	portsMu       sync.RWMutex
 	appPorts      map[uint16]uint16
+	appPortOwners map[uint16]map[app.PID]struct{}
 	excludedPorts map[uint16]struct{}
 
 	trackerMu    sync.RWMutex
@@ -90,6 +92,7 @@ func New(cfg *obi.Config, metrics imetrics.Reporter, pidsFilter ebpfcommon.Servi
 		pidKeys:       make(map[app.PID][]uint64),
 		liveKeys:      make(map[uint64]int),
 		appPorts:      make(map[uint16]uint16),
+		appPortOwners: make(map[uint16]map[app.PID]struct{}),
 		excludedPorts: make(map[uint16]struct{}),
 		writeTracker:  softprobe.SharedDataplaneBridge().WriteTracker(),
 	}
@@ -237,16 +240,31 @@ func currentMonotonicNs() uint64 {
 }
 
 func (p *Tracer) RegisterAppPort(appPort uint16) error {
+	return p.registerAppPortForPID(appPort, 0)
+}
+
+func (p *Tracer) registerAppPortForPID(appPort uint16, owner app.PID) error {
 	if appPort == 0 {
 		return nil
 	}
 	p.portsMu.Lock()
 	p.appPorts[appPort] = appPort
+	if owner != 0 {
+		owners := p.appPortOwners[appPort]
+		if owners == nil {
+			owners = make(map[app.PID]struct{})
+			p.appPortOwners[appPort] = owners
+		}
+		owners[owner] = struct{}{}
+	}
 	m := p.bpfObjects.SpAppPorts
 	p.portsMu.Unlock()
 
 	if m != nil {
-		val := appPort
+		val := BpfSpAppPortT{
+			TargetPort: appPort,
+			OwnerTgid:  uint32(owner),
+		}
 		return m.Update(&appPort, &val, ebpf.UpdateAny)
 	}
 	return nil
@@ -258,6 +276,7 @@ func (p *Tracer) UnregisterAppPort(appPort uint16) error {
 	}
 	p.portsMu.Lock()
 	delete(p.appPorts, appPort)
+	delete(p.appPortOwners, appPort)
 	m := p.bpfObjects.SpAppPorts
 	p.portsMu.Unlock()
 
@@ -276,9 +295,9 @@ func (p *Tracer) LookupRelocatedPort(appPort uint16) (uint16, bool) {
 		return 0, false
 	}
 	if p.bpfObjects.SpAppPorts != nil {
-		var val uint16
-		if err := p.bpfObjects.SpAppPorts.Lookup(&appPort, &val); err == nil && val != 0 {
-			return val, true
+		var val BpfSpAppPortT
+		if err := p.bpfObjects.SpAppPorts.Lookup(&appPort, &val); err == nil && val.TargetPort != 0 {
+			return val.TargetPort, true
 		}
 	}
 	p.portsMu.RLock()
@@ -344,7 +363,7 @@ func (p *Tracer) AllowPID(pid app.PID, ns uint32, _ *exec.FileInfo) {
 	if p.cfg.Softprobe.IngressProxyPort > 0 {
 		for _, port := range discoverListeningTCPPorts(uint32(pid)) {
 			if !p.isExcludedPort(port) {
-				_ = p.RegisterAppPort(port)
+				_ = p.registerAppPortForPID(port, pid)
 			}
 		}
 	}
@@ -352,8 +371,6 @@ func (p *Tracer) AllowPID(pid app.PID, ns uint32, _ *exec.FileInfo) {
 
 func (p *Tracer) BlockPID(pid app.PID, ns uint32) {
 	p.pidsMu.Lock()
-	defer p.pidsMu.Unlock()
-
 	keys, ok := p.pidKeys[pid]
 	if !ok {
 		keys = []uint64{uint64(uint32(pid)), pidKey(ns, uint32(pid))}
@@ -362,6 +379,56 @@ func (p *Tracer) BlockPID(pid app.PID, ns uint32) {
 
 	for _, k := range keys {
 		p.decrementKeyLocked(k)
+	}
+	p.pidsMu.Unlock()
+
+	p.purgeAppPortsForPID(pid)
+}
+
+func (p *Tracer) purgeAppPortsForPID(pid app.PID) {
+	if pid == 0 {
+		return
+	}
+	p.portsMu.Lock()
+	dropPorts := make(map[uint16]struct{})
+	for port, owners := range p.appPortOwners {
+		delete(owners, pid)
+		if len(owners) == 0 {
+			delete(p.appPortOwners, port)
+			delete(p.appPorts, port)
+			dropPorts[port] = struct{}{}
+		}
+	}
+	keepPorts := maps.Clone(p.appPorts)
+	m := p.bpfObjects.SpAppPorts
+	p.portsMu.Unlock()
+
+	if m != nil {
+		var (
+			key uint16
+			val BpfSpAppPortT
+		)
+		iter := m.Iterate()
+		for iter.Next(&key, &val) {
+			if val.OwnerTgid != uint32(pid) {
+				continue
+			}
+			if _, kept := keepPorts[key]; kept {
+				continue
+			}
+			dropPorts[key] = struct{}{}
+		}
+		if err := iter.Err(); err != nil {
+			p.log.Debug("failed iterating sp_app_ports", "error", err)
+		}
+		for port := range dropPorts {
+			if err := m.Delete(&port); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+				p.log.Debug("failed deleting stale sp_app_ports", "port", port, "error", err)
+			}
+		}
+	}
+	if len(dropPorts) > 0 {
+		p.log.Debug("removed softprobe app ports for blocked pid", "pid", pid, "ports", len(dropPorts))
 	}
 }
 
@@ -742,6 +809,9 @@ func (p *Tracer) Run(ctx context.Context, _ *ebpfcommon.EBPFEventContext, _ *msg
 		<-ctx.Done()
 		_ = reader.Close()
 	})
+	stopWG.Go(func() {
+		p.reconcileLoop(ctx)
+	})
 	defer stopWG.Wait()
 
 	var rec ringbuf.Record
@@ -755,6 +825,49 @@ func (p *Tracer) Run(ctx context.Context, _ *ebpfcommon.EBPFEventContext, _ *msg
 		}
 		p.recordWriteEvent(rec.RawSample)
 	}
+}
+
+var spInHostPIDNamespace = func() bool {
+	hostPID, nsPID, _ := currentProcessIdentity()
+	return hostPID == nsPID
+}
+
+func (p *Tracer) reconcileLoop(ctx context.Context) {
+	ticker := time.NewTicker(pidReconcileInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			p.reconcileStalePIDs()
+		}
+	}
+}
+
+func (p *Tracer) reconcileStalePIDs() int {
+	if !spInHostPIDNamespace() {
+		return 0
+	}
+	p.pidsMu.Lock()
+	pids := make([]app.PID, 0, len(p.pidKeys))
+	for pid := range p.pidKeys {
+		pids = append(pids, pid)
+	}
+	p.pidsMu.Unlock()
+
+	cleaned := 0
+	for _, pid := range pids {
+		if _, err := os.Stat(fmt.Sprintf("/proc/%d", uint32(pid))); !errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		p.BlockPID(pid, 0)
+		cleaned++
+	}
+	if cleaned > 0 {
+		p.log.Info("cleaned stale softprobe target pids", "count", cleaned)
+	}
+	return cleaned
 }
 
 func (p *Tracer) recordWriteEvent(raw []byte) {

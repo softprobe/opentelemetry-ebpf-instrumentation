@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 
 	"golang.org/x/net/netutil"
@@ -40,20 +41,59 @@ type endpoint struct {
 	start time.Time
 }
 
+type DetailsProvider func() any
+
+var detailsProviders = struct {
+	sync.RWMutex
+	providers map[string]DetailsProvider
+}{
+	providers: make(map[string]DetailsProvider),
+}
+
+// RegisterDetailsProvider adds an optional top-level detail object to the
+// /healthz response. The returned function removes the registration.
+func RegisterDetailsProvider(name string, provider DetailsProvider) func() {
+	if name == "" || provider == nil {
+		return func() {}
+	}
+	detailsProviders.Lock()
+	detailsProviders.providers[name] = provider
+	detailsProviders.Unlock()
+	return func() {
+		detailsProviders.Lock()
+		delete(detailsProviders.providers, name)
+		detailsProviders.Unlock()
+	}
+}
+
+func detailsSnapshot() map[string]any {
+	detailsProviders.RLock()
+	defer detailsProviders.RUnlock()
+	if len(detailsProviders.providers) == 0 {
+		return nil
+	}
+	out := make(map[string]any, len(detailsProviders.providers))
+	for name, provider := range detailsProviders.providers {
+		out[name] = provider()
+	}
+	return out
+}
+
 func (e *endpoint) ServeHTTP(w http.ResponseWriter, _ *http.Request) {
 	now := time.Now()
-	resp := struct {
-		SchemaVersion   int   `json:"schema_version"`
-		NowUnixNs       int64 `json:"now_unix_ns"`
-		ProcessUptimeNs int64 `json:"process_uptime_ns"`
-	}{
-		SchemaVersion:   schemaVersion,
-		NowUnixNs:       now.UnixNano(),
-		ProcessUptimeNs: now.Sub(e.start).Nanoseconds(),
+	resp := map[string]any{
+		"schema_version":    schemaVersion,
+		"now_unix_ns":       now.UnixNano(),
+		"process_uptime_ns": now.Sub(e.start).Nanoseconds(),
+	}
+	for name, detail := range detailsSnapshot() {
+		if _, exists := resp[name]; !exists {
+			resp[name] = detail
+		}
 	}
 
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(&resp)
+	_ = json.NewEncoder(w).Encode(resp)
 }
 
 func tcpListenAddr(address string, port int) string {

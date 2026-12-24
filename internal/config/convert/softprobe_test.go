@@ -33,6 +33,8 @@ func TestSoftprobeV2DefaultsAndRoundTrip(t *testing.T) {
 	require.Equal(t, 262144, cfg.Softprobe.MaxBodyBytes)
 	require.Equal(t, softprobe.DefaultFlushTimeout, cfg.Softprobe.FlushTimeout)
 	require.Equal(t, softprobe.DefaultOutputFormat, cfg.Softprobe.OutputFormat)
+	require.Equal(t, softprobe.DefaultUnknownProtocolPolicy, cfg.Softprobe.UnknownProtocolPolicy)
+	require.Nil(t, cfg.Softprobe.ExcludedPorts)
 
 	cfg.Softprobe.VectorLogsURL = "http://vector:8686/logs"
 	cfg.Softprobe.IngestionKey = "spk_test_roundtrip_123"
@@ -46,11 +48,14 @@ func TestSoftprobeV2DefaultsAndRoundTrip(t *testing.T) {
 	cfg.Softprobe.FlushTimeout = 15 * time.Second
 	cfg.Softprobe.OutputDir = "./cases"
 	cfg.Softprobe.OutputFormat = softprobe.OutputFormatJSON
+	cfg.Softprobe.UnknownProtocolPolicy = softprobe.UnknownProtocolLog
+	cfg.Softprobe.ExcludedPorts = []int{33060, 6379}
 
 	_, exported := RuntimeToV2(cfg)
 	require.NotNil(t, exported.Softprobe)
 	require.Equal(t, schema.Duration(5*time.Second), exported.Softprobe.RecordTimer)
 	require.Equal(t, schema.Duration(15*time.Second), exported.Softprobe.FlushTimeout)
+	require.Equal(t, []int{33060, 6379}, exported.Softprobe.ExcludedPorts)
 	roundTrip, err := V2ToRuntime(exported)
 	require.NoError(t, err)
 	require.Equal(t, cfg.Softprobe, roundTrip.Softprobe)
@@ -79,6 +84,9 @@ func TestSoftprobeV2Validation(t *testing.T) {
 		"record_timer: -1s",
 		"flush_timeout: -1s",
 		"output_format: toml",
+		"unknown_protocol_policy: drop",
+		"excluded_ports: [0]",
+		"excluded_ports: [65536]",
 	} {
 		t.Run(field, func(t *testing.T) {
 			body := "      enabled: true\n      " + field + "\n"
@@ -107,6 +115,8 @@ func TestSoftprobeV2LocalRecordingOptions(t *testing.T) {
       flush_timeout: 12s
       output_dir: ./cases
       output_format: JSON
+      unknown_protocol_policy: LOG
+      excluded_ports: [9000, 9001, 9000]
 `)))
 	require.NoError(t, err)
 	cfg, err := V2ToRuntime(ext)
@@ -115,6 +125,8 @@ func TestSoftprobeV2LocalRecordingOptions(t *testing.T) {
 	require.Equal(t, 12*time.Second, cfg.Softprobe.FlushTimeout)
 	require.Equal(t, "./cases", cfg.Softprobe.OutputDir)
 	require.Equal(t, softprobe.OutputFormatJSON, cfg.Softprobe.OutputFormat)
+	require.Equal(t, softprobe.UnknownProtocolLog, cfg.Softprobe.UnknownProtocolPolicy)
+	require.Equal(t, []int{9000, 9001, 9000}, cfg.Softprobe.ExcludedPorts)
 }
 
 func TestSoftprobeV2IngestionKeyEnvFallback(t *testing.T) {

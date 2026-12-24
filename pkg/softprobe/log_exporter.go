@@ -41,13 +41,17 @@ type LogRecordInput struct {
 	FD           int
 }
 
+var logRecordsDroppedTotal atomic.Uint64
+
 type LogExporter struct {
 	cfg            Config
 	replayRegistry *ReplayRegistry
 	client         *http.Client
 	ch             chan LogRecordInput
+	queueSize      int
 	flushInterval  time.Duration
 	maxBatch       int
+	dropped        atomic.Uint64
 	mu             sync.RWMutex
 	closed         bool
 	pending        atomic.Int64
@@ -73,6 +77,14 @@ func WithLogHTTPClient(c *http.Client) LogExporterOption {
 	}
 }
 
+func WithLogQueueSize(size int) LogExporterOption {
+	return func(l *LogExporter) {
+		if size > 0 {
+			l.queueSize = size
+		}
+	}
+}
+
 func NewLogExporter(cfg Config, replayRegistry *ReplayRegistry, opts ...LogExporterOption) *LogExporter {
 	cfg = cfg.WithDefaults()
 	if !cfg.Enabled || strings.TrimSpace(cfg.VectorLogsURL) == "" {
@@ -82,15 +94,18 @@ func NewLogExporter(cfg Config, replayRegistry *ReplayRegistry, opts ...LogExpor
 		cfg:            cfg,
 		replayRegistry: replayRegistry,
 		client:         &http.Client{Timeout: defaultLogHTTPTimeout},
-		ch:             make(chan LogRecordInput, defaultLogQueueSize),
+		queueSize:      defaultLogQueueSize,
 		flushInterval:  defaultLogFlushInterval,
 		maxBatch:       defaultLogMaxBatch,
 		done:           make(chan struct{}),
 		log:            slog.With("component", "softprobe.LogExporter"),
 	}
 	for _, opt := range opts {
-		opt(exp)
+		if opt != nil {
+			opt(exp)
+		}
 	}
+	exp.ch = make(chan LogRecordInput, exp.queueSize)
 	go exp.run()
 	return exp
 }
@@ -109,6 +124,7 @@ func (l *LogExporter) Enqueue(rec LogRecordInput) bool {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 	if l.closed {
+		l.recordDrop()
 		return false
 	}
 	l.pending.Add(1)
@@ -117,8 +133,24 @@ func (l *LogExporter) Enqueue(rec LogRecordInput) bool {
 		return true
 	default:
 		l.pending.Add(-1)
+		l.recordDrop()
 		return false
 	}
+}
+
+func (l *LogExporter) recordDrop() {
+	l.dropped.Add(1)
+	total := logRecordsDroppedTotal.Add(1)
+	if total == 1 {
+		l.log.Warn("softprobe log queue is full or closed; dropping log records")
+	}
+}
+
+func (l *LogExporter) Dropped() uint64 {
+	if l == nil {
+		return 0
+	}
+	return l.dropped.Load()
 }
 
 func (l *LogExporter) Drain(ctx context.Context) (int, error) {
