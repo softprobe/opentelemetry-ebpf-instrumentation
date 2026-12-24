@@ -1171,7 +1171,7 @@ func (h *PostgresProtocolHandler) queryDatabaseMock(
 		queryMocker.TargetResponse.SetAttribute(AttrLocalRelease, "1")
 	}
 
-	qRes, qErr := h.backendClient.QueryRecord(ctx, queryMocker, MockStrategyDatabase)
+	qRes, qErr := h.backendClient.QueryRecord(ctx, queryMocker, MockStrategyStrictMatch)
 	if qErr != nil {
 		if localIgnored {
 			h.stats.SkipMockForwards.Add(1)

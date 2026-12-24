@@ -15,6 +15,8 @@ Each runtime runs alongside an `sp-obi` sidecar sharing its PID and network name
 
 PostgreSQL, MySQL, Redis, and MongoDB run without host port bindings so the suite never collides with local developer stacks.
 
+PostgreSQL replay uses strict matching for both simple and extended queries. If a query binds a different ID, Arex requires a recording for that ID. MySQL keeps its existing last-value lookup.
+
 ## Run the Suite
 
 Make sure OpenSSL, `sp-backend:local`, the `sp` CLI, and an `sp-obi` test image are available on the host.
