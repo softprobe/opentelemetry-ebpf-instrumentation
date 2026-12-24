@@ -6,6 +6,7 @@ package softprobe // import "go.opentelemetry.io/obi/pkg/softprobe"
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"maps"
 	"net"
 	"net/netip"
@@ -771,14 +772,17 @@ type EgressTarget struct {
 type RedirectDataplane interface {
 	LookupEgressTarget(remoteAddr net.Addr) (EgressTarget, bool)
 	RegisterIngressListener(ln net.Listener) error
+	UnregisterIngressListener() error
+	UpdateProxyHealth(enabled bool) error
 }
 
 type DataplaneBridge struct {
-	mu            sync.RWMutex
-	writeTracker  *WriteContextTracker
-	exchangeCache *HTTPExchangeCache
-	ingressLn     net.Listener
-	dataplane     RedirectDataplane
+	mu                 sync.RWMutex
+	writeTracker       *WriteContextTracker
+	exchangeCache      *HTTPExchangeCache
+	ingressLn          net.Listener
+	dataplane          RedirectDataplane
+	proxyHealthEnabled bool
 }
 
 var sharedDataplaneBridge = sync.OnceValue(func() *DataplaneBridge {
@@ -817,22 +821,30 @@ func (b *DataplaneBridge) SetIngressListener(ln net.Listener) error {
 	dp := b.dataplane
 	b.mu.Unlock()
 
-	if dp != nil && ln != nil {
-		return dp.RegisterIngressListener(ln)
+	if dp == nil {
+		return nil
 	}
-	return nil
+	if ln == nil {
+		return dp.UnregisterIngressListener()
+	}
+	return dp.RegisterIngressListener(ln)
 }
 
 func (b *DataplaneBridge) AttachDataplane(dp RedirectDataplane) error {
 	b.mu.Lock()
 	b.dataplane = dp
 	ln := b.ingressLn
+	healthEnabled := b.proxyHealthEnabled
 	b.mu.Unlock()
 
-	if dp != nil && ln != nil {
-		return dp.RegisterIngressListener(ln)
+	if dp == nil {
+		return nil
 	}
-	return nil
+	errs := []error{dp.UpdateProxyHealth(healthEnabled)}
+	if ln != nil {
+		errs = append(errs, dp.RegisterIngressListener(ln))
+	}
+	return errors.Join(errs...)
 }
 
 func (b *DataplaneBridge) DetachDataplane(dp RedirectDataplane) {
@@ -841,6 +853,18 @@ func (b *DataplaneBridge) DetachDataplane(dp RedirectDataplane) {
 		b.dataplane = nil
 	}
 	b.mu.Unlock()
+}
+
+func (b *DataplaneBridge) ReportProxyHealth(enabled bool) error {
+	b.mu.Lock()
+	b.proxyHealthEnabled = enabled
+	dp := b.dataplane
+	b.mu.Unlock()
+
+	if dp == nil {
+		return nil
+	}
+	return dp.UpdateProxyHealth(enabled)
 }
 
 func (b *DataplaneBridge) LookupEgressTarget(remoteAddr net.Addr) (EgressTarget, bool) {

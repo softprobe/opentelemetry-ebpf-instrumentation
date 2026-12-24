@@ -141,6 +141,11 @@ func (f *FileExporter) closeInput() {
 
 func (f *FileExporter) run() {
 	defer close(f.done)
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			logRecoveredPanic(f.log, "file-exporter", recovered)
+		}
+	}()
 
 	ticker := time.NewTicker(f.flushInterval)
 	defer ticker.Stop()

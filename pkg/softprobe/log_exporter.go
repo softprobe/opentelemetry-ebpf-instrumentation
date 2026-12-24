@@ -157,6 +157,11 @@ func (l *LogExporter) closeInput() {
 
 func (l *LogExporter) run() {
 	defer close(l.done)
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			logRecoveredPanic(l.log, "log-exporter", recovered)
+		}
+	}()
 
 	ticker := time.NewTicker(l.flushInterval)
 	defer ticker.Stop()

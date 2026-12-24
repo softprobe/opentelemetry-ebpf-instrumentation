@@ -27,7 +27,7 @@ jobs:
       - name: Generate BPF bindings
         run: make docker-generate
       - name: Run Softprobe-critical Go unit tests
-        run: go test -count=1 ./pkg/obi ./pkg/appolly/discover ./pkg/internal/ebpf/generictracer
+        run: go test -count=1 ./pkg/obi ./pkg/appolly/discover ./pkg/internal/ebpf/generictracer ./pkg/softprobe/... ./pkg/internal/ebpf/softprobetracer/...
       - name: Build Linux amd64 OBI binary
         run: GOOS=linux GOARCH=amd64 go build -o /tmp/obi ./cmd/obi
 

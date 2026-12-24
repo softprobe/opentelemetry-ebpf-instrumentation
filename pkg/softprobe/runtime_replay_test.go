@@ -18,6 +18,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -68,8 +69,10 @@ func TestDataplaneBridgeBidirectionalRegistrationOrder(t *testing.T) {
 }
 
 type fakeDataplane struct {
-	mu sync.Mutex
-	ln net.Listener
+	mu         sync.Mutex
+	ln         net.Listener
+	health     []bool
+	unregister int
 }
 
 func (f *fakeDataplane) LookupEgressTarget(_ net.Addr) (EgressTarget, bool) {
@@ -83,10 +86,37 @@ func (f *fakeDataplane) RegisterIngressListener(ln net.Listener) error {
 	return nil
 }
 
+func (f *fakeDataplane) UnregisterIngressListener() error {
+	f.mu.Lock()
+	f.ln = nil
+	f.unregister++
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *fakeDataplane) UpdateProxyHealth(enabled bool) error {
+	f.mu.Lock()
+	f.health = append(f.health, enabled)
+	f.mu.Unlock()
+	return nil
+}
+
 func (f *fakeDataplane) registered() net.Listener {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.ln
+}
+
+func (f *fakeDataplane) healthReports() []bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.health)
+}
+
+func (f *fakeDataplane) unregisterCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.unregister
 }
 
 func TestIngressReplayT0RegistrationAndT3SynchronousCommit(t *testing.T) {

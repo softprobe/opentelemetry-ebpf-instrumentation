@@ -95,6 +95,7 @@ type EgressStats struct {
 	SkipMockForwards atomic.Uint64
 	EmptyMissBlocks  atomic.Uint64
 	UpstreamDials    atomic.Uint64
+	Panics           atomic.Uint64
 }
 
 type HTTPHandlerOption func(*HTTPProtocolHandler)
@@ -141,6 +142,7 @@ type HTTPProtocolHandler struct {
 	dialContext     func(ctx context.Context, network, address string) (net.Conn, error)
 	stats           *EgressStats
 	log             *slog.Logger
+	onPanic         func(string)
 
 	transportsMu sync.Mutex
 	transports   map[upstreamKey]*http.Transport
@@ -299,7 +301,7 @@ func (h *HTTPProtocolHandler) spliceNonHTTPTLS(
 	if err := upTLS.HandshakeContext(ctx); err != nil {
 		return err
 	}
-	spliceConnections(clientTLS, clientBuf, upTLS)
+	spliceConnections(clientTLS, clientBuf, upTLS, h.onPanic)
 	return nil
 }
 
@@ -382,6 +384,15 @@ func (h *HTTPProtocolHandler) serveHTTP2Connection(
 
 	h2Srv := &http2.Server{}
 	handler := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				h.stats.Panics.Add(1)
+				if h.onPanic != nil {
+					h.onPanic("http2-handler")
+				}
+				logRecoveredPanic(h.log, "http2-handler", recovered, "orig_dst", oc.OrigDst, "method", req.Method, "path", req.URL.Path)
+			}
+		}()
 		reqBody, err := readFullBody(req.Body)
 		if req.Body != nil {
 			_ = req.Body.Close()
@@ -425,6 +436,7 @@ func (h *HTTPProtocolHandler) serveHTTP2Connection(
 
 	done := make(chan struct{})
 	go func() {
+		defer recoverPanic(h.log, "http2-conn-cancel", h.onPanic, "orig_dst", oc.OrigDst)
 		select {
 		case <-ctx.Done():
 			_ = conn.Close()

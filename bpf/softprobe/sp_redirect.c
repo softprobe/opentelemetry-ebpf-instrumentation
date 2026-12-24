@@ -31,6 +31,16 @@ volatile const u32 sp_obi_ns_id = 0;
 volatile const u16 sp_ingress_proxy_port = 0;
 volatile const u16 sp_egress_proxy_port = 0;
 
+#define SP_PROXY_HEALTH_TIMEOUT_NS (3ULL * 1000000000ULL)
+
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __type(key, u32);
+    __type(value, sp_proxy_state_t);
+    __uint(max_entries, 1);
+    __uint(pinning, OBI_PIN_INTERNAL);
+} sp_proxy_state SEC(".maps");
+
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __type(key, u64);
@@ -187,6 +197,16 @@ static __always_inline bool sp_port_excluded(u16 dport) {
     return bpf_map_lookup_elem(&sp_excluded_ports, &dport) != NULL;
 }
 
+static __always_inline bool sp_proxy_ready(void) {
+    const u32 key = 0;
+    const sp_proxy_state_t *state = bpf_map_lookup_elem(&sp_proxy_state, &key);
+    if (!state || !state->enabled || state->heartbeat_ns == 0) {
+        return false;
+    }
+    const u64 now = bpf_ktime_get_ns();
+    return now >= state->heartbeat_ns && now - state->heartbeat_ns <= SP_PROXY_HEALTH_TIMEOUT_NS;
+}
+
 static __always_inline bool sp_is_ipv4_loopback(__be32 ip4) {
     return (bpf_ntohl(ip4) >> 24) == 127;
 }
@@ -265,6 +285,9 @@ int sp_connect4(struct bpf_sock_addr *ctx) {
     if (sp_is_ipv4_loopback(ctx->user_ip4) && bpf_map_lookup_elem(&sp_app_ports, &dport) != NULL) {
         return 1;
     }
+    if (!sp_proxy_ready()) {
+        return 1;
+    }
 
     const u64 cookie = bpf_get_socket_cookie(ctx);
     sp_orig_dst_t orig = {};
@@ -273,7 +296,9 @@ int sp_connect4(struct bpf_sock_addr *ctx) {
     orig.family = AF_INET;
     orig.pid = sp_caller_pid(task);
 
-    bpf_map_update_elem(&sp_orig_dst, &cookie, &orig, BPF_ANY);
+    if (bpf_map_update_elem(&sp_orig_dst, &cookie, &orig, BPF_ANY) != 0) {
+        return 1;
+    }
     u64 zero_off = 0;
     bpf_map_update_elem(&sp_sock_write_off, &cookie, &zero_off, BPF_NOEXIST);
 
@@ -305,6 +330,9 @@ int sp_connect6(struct bpf_sock_addr *ctx) {
     if (sp_is_ipv6_loopback(ip6) && bpf_map_lookup_elem(&sp_app_ports, &dport) != NULL) {
         return 1;
     }
+    if (!sp_proxy_ready()) {
+        return 1;
+    }
 
     const u64 cookie = bpf_get_socket_cookie(ctx);
     sp_orig_dst_t orig = {};
@@ -313,7 +341,9 @@ int sp_connect6(struct bpf_sock_addr *ctx) {
     orig.family = AF_INET6;
     orig.pid = sp_caller_pid(task);
 
-    bpf_map_update_elem(&sp_orig_dst, &cookie, &orig, BPF_ANY);
+    if (bpf_map_update_elem(&sp_orig_dst, &cookie, &orig, BPF_ANY) != 0) {
+        return 1;
+    }
     u64 zero_off = 0;
     bpf_map_update_elem(&sp_sock_write_off, &cookie, &zero_off, BPF_NOEXIST);
 
@@ -459,6 +489,9 @@ int sp_sk_lookup(struct bpf_sk_lookup *ctx) {
     const u16 rport = bpf_ntohs(ctx->remote_port);
     sp_bypass_key_t bkey = {.client_port = rport, .target_port = lport};
     if (bpf_map_lookup_elem(&sp_obi_bypass_ports, &bkey) != NULL) {
+        return SK_PASS;
+    }
+    if (!sp_proxy_ready()) {
         return SK_PASS;
     }
 

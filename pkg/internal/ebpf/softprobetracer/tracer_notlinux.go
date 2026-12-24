@@ -38,31 +38,33 @@ func (p *Tracer) LookupOrigDst(_ net.Addr) (uint64, OrigDst, bool)              
 func (p *Tracer) LookupEgressTarget(_ net.Addr) (softprobe.EgressTarget, bool) {
 	return softprobe.EgressTarget{}, false
 }
-func (p *Tracer) LookupOrigDstByCookie(_ uint64) (OrigDst, bool)                 { return OrigDst{}, false }
-func (p *Tracer) RegisterIngressListener(_ net.Listener) error                   { return nil }
-func (p *Tracer) RegisterAppPort(_ uint16) error                                 { return nil }
-func (p *Tracer) UnregisterAppPort(_ uint16) error                               { return nil }
-func (p *Tracer) LookupRelocatedPort(_ uint16) (uint16, bool)                    { return 0, false }
-func (p *Tracer) RegisterExcludedPort(_ uint16) error                            { return nil }
-func (p *Tracer) AllowPID(_ app.PID, _ uint32, _ *exec.FileInfo)                 {}
-func (p *Tracer) BlockPID(_ app.PID, _ uint32)                                   {}
-func (p *Tracer) LoadSpecs() ([]*ebpfcommon.SpecBundle, error)                   { return nil, nil }
-func (p *Tracer) AddCloser(_ ...io.Closer)                                       {}
-func (p *Tracer) Close() error                                                   { return nil }
-func (p *Tracer) GoProbes() map[string][]*ebpfcommon.ProbeDesc                   { return nil }
-func (p *Tracer) KProbes() map[string]ebpfcommon.ProbeDesc                       { return nil }
-func (p *Tracer) UProbes() map[string]map[string][]*ebpfcommon.ProbeDesc         { return nil }
-func (p *Tracer) USDTProbes() map[string][]*ebpfcommon.USDTProbeDesc             { return nil }
-func (p *Tracer) Tracepoints() map[string]ebpfcommon.ProbeDesc                   { return nil }
-func (p *Tracer) SocketFilters() []*ebpf.Program                                 { return nil }
-func (p *Tracer) SockMsgs() []ebpfcommon.SockMsg                                 { return nil }
-func (p *Tracer) SockOps() []ebpfcommon.SockOps                                  { return nil }
-func (p *Tracer) Iters() []*ebpfcommon.Iter                                      { return nil }
-func (p *Tracer) Tracing() []*ebpfcommon.Tracing                                 { return nil }
-func (p *Tracer) RecordInstrumentedLib(_ uint64, _ []io.Closer)                  {}
-func (p *Tracer) AddInstrumentedLibRef(_ uint64)                                 {}
-func (p *Tracer) UnlinkInstrumentedLib(_ uint64)                                 {}
-func (p *Tracer) AlreadyInstrumentedLib(_ uint64) bool                           { return false }
+func (p *Tracer) LookupOrigDstByCookie(_ uint64) (OrigDst, bool)         { return OrigDst{}, false }
+func (p *Tracer) RegisterIngressListener(_ net.Listener) error           { return nil }
+func (p *Tracer) UnregisterIngressListener() error                       { return nil }
+func (p *Tracer) UpdateProxyHealth(_ bool) error                         { return nil }
+func (p *Tracer) RegisterAppPort(_ uint16) error                         { return nil }
+func (p *Tracer) UnregisterAppPort(_ uint16) error                       { return nil }
+func (p *Tracer) LookupRelocatedPort(_ uint16) (uint16, bool)            { return 0, false }
+func (p *Tracer) RegisterExcludedPort(_ uint16) error                    { return nil }
+func (p *Tracer) AllowPID(_ app.PID, _ uint32, _ *exec.FileInfo)         {}
+func (p *Tracer) BlockPID(_ app.PID, _ uint32)                           {}
+func (p *Tracer) LoadSpecs() ([]*ebpfcommon.SpecBundle, error)           { return nil, nil }
+func (p *Tracer) AddCloser(_ ...io.Closer)                               {}
+func (p *Tracer) Close() error                                           { return nil }
+func (p *Tracer) GoProbes() map[string][]*ebpfcommon.ProbeDesc           { return nil }
+func (p *Tracer) KProbes() map[string]ebpfcommon.ProbeDesc               { return nil }
+func (p *Tracer) UProbes() map[string]map[string][]*ebpfcommon.ProbeDesc { return nil }
+func (p *Tracer) USDTProbes() map[string][]*ebpfcommon.USDTProbeDesc     { return nil }
+func (p *Tracer) Tracepoints() map[string]ebpfcommon.ProbeDesc           { return nil }
+func (p *Tracer) SocketFilters() []*ebpf.Program                         { return nil }
+func (p *Tracer) SockMsgs() []ebpfcommon.SockMsg                         { return nil }
+func (p *Tracer) SockOps() []ebpfcommon.SockOps                          { return nil }
+func (p *Tracer) Iters() []*ebpfcommon.Iter                              { return nil }
+func (p *Tracer) Tracing() []*ebpfcommon.Tracing                         { return nil }
+func (p *Tracer) RecordInstrumentedLib(_ uint64, _ []io.Closer)          {}
+func (p *Tracer) AddInstrumentedLibRef(_ uint64)                         {}
+func (p *Tracer) UnlinkInstrumentedLib(_ uint64)                         {}
+func (p *Tracer) AlreadyInstrumentedLib(_ uint64) bool                   { return false }
 func (p *Tracer) Run(_ context.Context, _ *ebpfcommon.EBPFEventContext, _ *msg.Queue[[]request.Span]) {
 }
 func (p *Tracer) RegisterOffsets(_ *exec.FileInfo, _ *goexec.Offsets) {}

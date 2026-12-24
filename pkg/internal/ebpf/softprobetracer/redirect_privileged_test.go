@@ -1,7 +1,7 @@
 // Copyright The OpenTelemetry Authors
 // SPDX-License-Identifier: Apache-2.0
 
-//go:build linux
+//go:build linux && privileged_tests
 
 package softprobetracer // import "go.opentelemetry.io/obi/pkg/internal/ebpf/softprobetracer"
 
@@ -470,6 +470,11 @@ func TestPrivilegedEBPFRedirectAndWriteCorrelation(t *testing.T) {
 	require.NoError(t, tr.AttachNetNS("/proc/self/ns/net"))
 	require.NoError(t, tr.RegisterIngressListener(ingressLn))
 
+	bridge := softprobe.SharedDataplaneBridge()
+	require.NoError(t, bridge.ReportProxyHealth(true))
+	require.NoError(t, tr.UpdateProxyHealth(true))
+	t.Cleanup(func() { _ = bridge.ReportProxyHealth(false) })
+
 	runCtx, cancelRun := context.WithCancel(context.Background())
 	var runWG sync.WaitGroup
 	runWG.Go(func() {
@@ -678,6 +683,24 @@ func TestPrivilegedEBPFRedirectAndWriteCorrelation(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, callerCmd.Wait())
 		assert.Equal(t, "VIA_OBI_INGRESS->TARGET_APP:hello-inbound", strings.TrimSpace(callerReply))
+
+		require.NoError(t, tr.UpdateProxyHealth(false))
+		defer func() { require.NoError(t, tr.UpdateProxyHealth(true)) }()
+
+		directCmd, directStdin, directStdout := spawnHelperInCgroup(
+			t,
+			-1,
+			"external-caller",
+			fmt.Sprintf("127.0.0.1:%d", appPort),
+		)
+		_, err = io.WriteString(directStdin, "GO\n")
+		require.NoError(t, err)
+
+		directReply, err := directStdout.ReadString('\n')
+		require.NoError(t, err)
+		require.NoError(t, directCmd.Wait())
+		assert.Equal(t, "TARGET_APP:hello-inbound", strings.TrimSpace(directReply),
+			"unhealthy proxy must let ingress traffic bypass sk_lookup")
 	})
 
 	t.Run("Concurrent20GoroutinesLocklessWriteOffsetTraceCorrelation", func(t *testing.T) {
@@ -853,5 +876,93 @@ func TestPrivilegedEBPFRedirectAndWriteCorrelation(t *testing.T) {
 
 			offset += uint64(frameLen)
 		}
+	})
+
+	t.Run("FailOpenHealthGate", func(t *testing.T) {
+		directLn, err := net.Listen("tcp4", "127.0.0.1:0")
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = directLn.Close() })
+
+		var directHits atomic.Int32
+		go func() {
+			for {
+				c, accErr := directLn.Accept()
+				if accErr != nil {
+					return
+				}
+				directHits.Add(1)
+				go func(conn net.Conn) {
+					defer conn.Close()
+					msg, rdErr := bufio.NewReader(conn).ReadString('\n')
+					if rdErr == nil {
+						_, _ = fmt.Fprintf(conn, "direct-upstream:%s", msg)
+					}
+				}(c)
+			}
+		}()
+
+		dial := func(t *testing.T, expectEgress bool) {
+			t.Helper()
+			if l, ok := egressLn.(*net.TCPListener); ok {
+				require.NoError(t, l.SetDeadline(time.Now().Add(2*time.Second)))
+				defer func() { _ = l.SetDeadline(time.Time{}) }()
+			}
+			egressCh := make(chan string, 1)
+			go func() {
+				c, accErr := egressLn.Accept()
+				if accErr != nil {
+					egressCh <- ""
+					return
+				}
+				defer c.Close()
+				msg, _ := bufio.NewReader(c).ReadString('\n')
+				_, _ = fmt.Fprintf(c, "via-egress:%s", msg)
+				egressCh <- msg
+			}()
+
+			beforeDirect := directHits.Load()
+			cmd, stdin, stdout := spawnHelperInCgroup(t, cgFD, "outbound-dial", "tcp4", directLn.Addr().String())
+			childPID := uint32(cmd.Process.Pid)
+			tr.AllowPID(app.PID(childPID), nsID, nil)
+			defer tr.BlockPID(app.PID(childPID), nsID)
+
+			_, err := io.WriteString(stdin, "GO\n")
+			require.NoError(t, err)
+			rawOut, err := stdout.ReadString('\n')
+			require.NoError(t, err)
+			require.NoError(t, cmd.Wait())
+
+			var res childDialResult
+			require.NoError(t, json.Unmarshal([]byte(rawOut), &res))
+			egressMsg := <-egressCh
+			if expectEgress {
+				assert.Equal(t, "ping-outbound", strings.TrimSpace(egressMsg), "fresh healthy state must redirect new connections")
+				assert.Equal(t, beforeDirect, directHits.Load())
+				assert.Equal(t, "via-egress:ping-outbound", res.Reply)
+				return
+			}
+			assert.Empty(t, egressMsg, "unhealthy state must not redirect new connections")
+			assert.Greater(t, directHits.Load(), beforeDirect)
+			assert.Equal(t, "direct-upstream:ping-outbound", res.Reply)
+		}
+
+		require.NoError(t, tr.UpdateProxyHealth(false))
+		dial(t, false)
+
+		require.NoError(t, tr.UpdateProxyHealth(true))
+		dial(t, true)
+
+		require.NoError(t, tr.UpdateProxyHealth(false))
+		dial(t, false)
+
+		require.NoError(t, tr.UpdateProxyHealth(true))
+		dial(t, true)
+
+		time.Sleep(3200 * time.Millisecond)
+		dial(t, false)
+
+		require.NoError(t, tr.UpdateProxyHealth(true))
+		dial(t, true)
+		t.Cleanup(func() { _ = tr.UpdateProxyHealth(true) })
 	})
 }

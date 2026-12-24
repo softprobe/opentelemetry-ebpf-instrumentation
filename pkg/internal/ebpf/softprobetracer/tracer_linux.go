@@ -42,7 +42,7 @@ import (
 	"go.opentelemetry.io/obi/pkg/softprobe"
 )
 
-//go:generate $BPF2GO -cc $BPF_CLANG -cflags $BPF_CFLAGS -type sp_orig_dst_t -type sp_tuple_key_t -type sp_bypass_key_t -type sp_write_ctx_event_t -type trace_key_t -type tp_info_pid_t -target $BPF_TARGETS Bpf ../../../../bpf/softprobe/sp_redirect.c -- -I../../../../bpf
+//go:generate $BPF2GO -cc $BPF_CLANG -cflags $BPF_CFLAGS -type sp_orig_dst_t -type sp_tuple_key_t -type sp_bypass_key_t -type sp_proxy_state_t -type sp_write_ctx_event_t -type trace_key_t -type tp_info_pid_t -target $BPF_TARGETS Bpf ../../../../bpf/softprobe/sp_redirect.c -- -I../../../../bpf
 
 const (
 	cgroupFSRoot   = "/sys/fs/cgroup"
@@ -200,6 +200,40 @@ func (p *Tracer) RegisterIngressListener(ln net.Listener) error {
 		return fmt.Errorf("softprobetracer: listener control: %w", ctrlErr)
 	}
 	return updateErr
+}
+
+func (p *Tracer) UnregisterIngressListener() error {
+	if p.bpfObjects.SpIngressSockmap == nil {
+		return nil
+	}
+	key := uint32(0)
+	err := p.bpfObjects.SpIngressSockmap.Delete(&key)
+	if errors.Is(err, ebpf.ErrKeyNotExist) {
+		return nil
+	}
+	return err
+}
+
+func (p *Tracer) UpdateProxyHealth(enabled bool) error {
+	m := p.bpfObjects.SpProxyState
+	if m == nil {
+		return nil
+	}
+	key := uint32(0)
+	state := BpfSpProxyStateT{}
+	if enabled {
+		state.Enabled = 1
+		state.HeartbeatNs = currentMonotonicNs()
+	}
+	return m.Update(&key, &state, ebpf.UpdateAny)
+}
+
+func currentMonotonicNs() uint64 {
+	var ts unix.Timespec
+	if err := unix.ClockGettime(unix.CLOCK_MONOTONIC, &ts); err != nil {
+		return 0
+	}
+	return uint64(ts.Sec)*1e9 + uint64(ts.Nsec)
 }
 
 func (p *Tracer) RegisterAppPort(appPort uint16) error {
@@ -471,6 +505,10 @@ func (p *Tracer) AttachCgroup(cgroupPath string) error {
 		return nil
 	}
 	p.closerMu.Unlock()
+
+	if err := p.UpdateProxyHealth(false); err != nil {
+		return fmt.Errorf("initializing softprobe proxy health state: %w", err)
+	}
 
 	type cgroupProg struct {
 		name   string

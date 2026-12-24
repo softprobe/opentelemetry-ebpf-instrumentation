@@ -23,10 +23,13 @@ import (
 )
 
 const (
-	defaultHeartbeatInterval = 30 * time.Second
-	defaultHeartbeatTimeout  = 5 * time.Second
-	defaultEgressPeekTimeout = time.Second
-	defaultTLSPeekTimeout    = 5 * time.Second
+	defaultHeartbeatInterval   = 30 * time.Second
+	defaultHeartbeatTimeout    = 5 * time.Second
+	defaultEgressPeekTimeout   = time.Second
+	defaultTLSPeekTimeout      = 5 * time.Second
+	defaultProxyHealthInterval = 500 * time.Millisecond
+	defaultPanicFuseWindow     = 10 * time.Second
+	defaultPanicFuseThreshold  = 5
 )
 
 type RuntimeOption func(*Runtime)
@@ -134,14 +137,17 @@ type Runtime struct {
 	dialRaw             func(ctx context.Context, network, address string) (net.Conn, error)
 	log                 *slog.Logger
 
-	mu          sync.Mutex
-	egressLns   []net.Listener
-	activeConns map[net.Conn]struct{}
-	closing     bool
-	wg          sync.WaitGroup
-	stopOnce    sync.Once
-	stopped     chan struct{}
-	wroteCAFile bool
+	mu           sync.Mutex
+	egressLns    []net.Listener
+	activeConns  map[net.Conn]struct{}
+	closing      bool
+	proxyHealthy bool
+	fuseOpen     bool
+	panicTimes   []time.Time
+	wg           sync.WaitGroup
+	stopOnce     sync.Once
+	stopped      chan struct{}
+	wroteCAFile  bool
 }
 
 func NewRuntime(cfg Config, opts ...RuntimeOption) (*Runtime, error) {
@@ -197,6 +203,7 @@ func NewRuntime(cfg Config, opts ...RuntimeOption) (*Runtime, error) {
 		rt.backendClient,
 		httpOpts...,
 	)
+	rt.httpHandler.onPanic = rt.recordPanic
 
 	postgresOpts := make([]PostgresHandlerOption, 0, len(rt.postgresOpts)+2)
 	postgresOpts = append(postgresOpts, WithPostgresExchangeCache(rt.bridge.ExchangeCache()))
@@ -260,6 +267,10 @@ func NewRuntime(cfg Config, opts ...RuntimeOption) (*Runtime, error) {
 			rt.bridge,
 			ingressOpts...,
 		)
+		rt.ingress.onFailure = func(err error) {
+			rt.markProxyUnhealthy("ingress listener failed", "error", err)
+		}
+		rt.ingress.onPanic = rt.recordPanic
 	}
 
 	return rt, nil
@@ -351,7 +362,108 @@ func (r *Runtime) Start(ctx context.Context) error {
 		})
 	}
 
+	if r.ingress != nil || r.cfg.EgressProxyPort > 0 {
+		r.enableProxyHealth()
+		r.wg.Go(func() {
+			r.proxyHealthLoop(ctx)
+		})
+	}
+
 	return nil
+}
+
+func (r *Runtime) enableProxyHealth() {
+	r.mu.Lock()
+	if r.closing || r.fuseOpen {
+		r.mu.Unlock()
+		return
+	}
+	r.proxyHealthy = true
+	err := r.bridge.ReportProxyHealth(true)
+	r.mu.Unlock()
+	if err != nil {
+		r.log.Debug("failed reporting softprobe proxy healthy", "error", err)
+	}
+}
+
+func (r *Runtime) reportProxyHealthHeartbeat() {
+	r.mu.Lock()
+	if !r.proxyHealthy || r.closing || r.fuseOpen {
+		r.mu.Unlock()
+		return
+	}
+	err := r.bridge.ReportProxyHealth(true)
+	r.mu.Unlock()
+	if err != nil {
+		r.log.Debug("failed refreshing softprobe proxy health", "error", err)
+	}
+}
+
+func (r *Runtime) markProxyUnhealthy(reason string, attrs ...any) {
+	r.mu.Lock()
+	changed := r.proxyHealthy
+	r.proxyHealthy = false
+	err := r.bridge.ReportProxyHealth(false)
+	r.mu.Unlock()
+	if changed {
+		args := append([]any{"reason", reason}, attrs...)
+		r.log.Warn("softprobe dataplane unhealthy, failing open", args...)
+	}
+	if err != nil {
+		r.log.Debug("failed reporting softprobe proxy unhealthy", "error", err)
+	}
+}
+
+func (r *Runtime) proxyHealthLoop(ctx context.Context) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			logRecoveredPanic(r.log, "proxy-health", recovered)
+		}
+	}()
+	ticker := time.NewTicker(defaultProxyHealthInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-r.stopped:
+			return
+		case <-ticker.C:
+			r.reportProxyHealthHeartbeat()
+		}
+	}
+}
+
+func (r *Runtime) recordPanic(component string) {
+	now := time.Now()
+	cutoff := now.Add(-defaultPanicFuseWindow)
+	r.mu.Lock()
+	kept := r.panicTimes[:0]
+	for _, t := range r.panicTimes {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	kept = append(kept, now)
+	r.panicTimes = kept
+	opened := !r.fuseOpen && len(kept) >= defaultPanicFuseThreshold
+	var reportErr error
+	if opened {
+		r.fuseOpen = true
+		r.proxyHealthy = false
+		reportErr = r.bridge.ReportProxyHealth(false)
+	}
+	r.mu.Unlock()
+	if !opened {
+		return
+	}
+	r.log.Error("softprobe dataplane fuse opened: failing open after repeated panics",
+		"scope", component,
+		"threshold", defaultPanicFuseThreshold,
+		"window", defaultPanicFuseWindow)
+	if reportErr != nil {
+		r.log.Debug("failed reporting softprobe proxy unhealthy", "error", reportErr)
+	}
 }
 
 func (r *Runtime) Run(ctx context.Context) error {
@@ -371,13 +483,20 @@ func (r *Runtime) Close() error {
 		closeBackend = true
 		close(r.stopped)
 		SetActiveCAPEM(nil)
+		r.mu.Lock()
+		r.closing = true
+		r.proxyHealthy = false
+		healthErr := r.bridge.ReportProxyHealth(false)
+		r.mu.Unlock()
+		if healthErr != nil {
+			r.log.Debug("failed reporting softprobe proxy unhealthy", "error", healthErr)
+		}
 		if r.ingress != nil {
 			if err := r.ingress.Close(); err != nil {
 				errs = append(errs, err)
 			}
 		}
 		r.mu.Lock()
-		r.closing = true
 		lns := r.egressLns
 		r.egressLns = nil
 		conns := make([]net.Conn, 0, len(r.activeConns))
@@ -447,6 +566,13 @@ func (r *Runtime) startEgressListeners(ctx context.Context) error {
 		r.wg.Add(1)
 		go func(listener net.Listener) {
 			defer r.wg.Done()
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					r.recordPanic("egress-accept")
+					logRecoveredPanic(r.log, "egress-accept", recovered, "listener", listener.Addr())
+					r.markProxyUnhealthy("egress accept loop panicked", "listener", listener.Addr())
+				}
+			}()
 			r.acceptEgressLoop(ctx, listener)
 		}(ln)
 	}
@@ -481,6 +607,7 @@ func (r *Runtime) acceptEgressLoop(ctx context.Context, ln net.Listener) {
 			default:
 			}
 			if errors.Is(err, net.ErrClosed) {
+				r.markProxyUnhealthy("egress listener closed", "listener", ln.Addr())
 				return
 			}
 			r.log.Debug("softprobe egress accept error", "error", err)
@@ -510,6 +637,7 @@ func (r *Runtime) lookupEgressTarget(remoteAddr net.Addr) (EgressTarget, bool) {
 
 func (r *Runtime) handleEgressConn(ctx context.Context, rawConn net.Conn) {
 	defer func() { _ = rawConn.Close() }()
+	defer recoverPanic(r.log, "egress", r.recordPanic, "remote", rawConn.RemoteAddr())
 
 	target, ok := r.lookupEgressTarget(rawConn.RemoteAddr())
 	if !ok || !target.AddrPort.IsValid() {
@@ -554,7 +682,7 @@ func (r *Runtime) handleEgressConn(ctx context.Context, rawConn net.Conn) {
 
 	for _, handler := range handlers {
 		if handler.CanHandle(peek, origPort) {
-			if err := handler.HandleConnection(ctx, oc); err != nil {
+			if err := r.invokeEgressHandler(handler, ctx, oc); err != nil {
 				r.log.Debug("egress protocol handler finished with error", "handler", handler.Name(), "orig_dst", target.AddrPort, "error", err)
 			}
 			return
@@ -567,10 +695,43 @@ func (r *Runtime) handleEgressConn(ctx context.Context, rawConn net.Conn) {
 		return
 	}
 	defer func() { _ = upConn.Close() }()
-	spliceConnections(cc, br, upConn)
+	spliceConnections(cc, br, upConn, r.recordPanic)
+}
+
+func (r *Runtime) invokeEgressHandler(handler OutgoingProtocolHandler, ctx context.Context, oc OutgoingConnectionContext) (err error) {
+	defer func() {
+		recovered := recover()
+		if recovered == nil {
+			return
+		}
+		if stats := handlerStats(handler); stats != nil {
+			stats.Panics.Add(1)
+		}
+		r.recordPanic("egress:" + handler.Name())
+		logRecoveredPanic(r.log, "egress:"+handler.Name(), recovered,
+			"orig_dst", oc.OrigDst, "remote", oc.ClientConn.RemoteAddr())
+		err = fmt.Errorf("softprobe handler %s panicked: %v", handler.Name(), recovered)
+	}()
+	return handler.HandleConnection(ctx, oc)
+}
+
+type handlerStatsProvider interface {
+	Stats() *EgressStats
+}
+
+func handlerStats(handler OutgoingProtocolHandler) *EgressStats {
+	if provider, ok := handler.(handlerStatsProvider); ok {
+		return provider.Stats()
+	}
+	return nil
 }
 
 func (r *Runtime) heartbeatLoop(ctx context.Context) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			logRecoveredPanic(r.log, "heartbeat", recovered)
+		}
+	}()
 	host, _ := os.Hostname()
 	send := func(status string) {
 		hbCtx, cancel := context.WithTimeout(context.Background(), defaultHeartbeatTimeout)

@@ -58,6 +58,8 @@ type IngressListener struct {
 	resolveTarget  func(net.Conn) (string, error)
 	dialContext    func(ctx context.Context, network, address string) (net.Conn, error)
 	log            *slog.Logger
+	onFailure      func(error)
+	onPanic        func(string)
 
 	mu          sync.Mutex
 	ln          net.Listener
@@ -175,6 +177,15 @@ func (l *IngressListener) trackConn(c net.Conn, add bool) bool {
 
 func (l *IngressListener) acceptLoop(ctx context.Context, ln net.Listener) {
 	defer l.wg.Done()
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			if l.onPanic != nil {
+				l.onPanic("ingress-accept")
+			}
+			logRecoveredPanic(l.log, "ingress-accept", recovered, "listener", ln.Addr())
+			l.notifyFailure(fmt.Errorf("ingress accept loop panicked: %v", recovered))
+		}
+	}()
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
@@ -186,6 +197,7 @@ func (l *IngressListener) acceptLoop(ctx context.Context, ln net.Listener) {
 			default:
 			}
 			if errors.Is(err, net.ErrClosed) {
+				l.notifyFailure(err)
 				return
 			}
 			l.log.Debug("softprobe ingress accept error", "error", err)
@@ -206,6 +218,12 @@ func (l *IngressListener) acceptLoop(ctx context.Context, ln net.Listener) {
 	}
 }
 
+func (l *IngressListener) notifyFailure(err error) {
+	if l.onFailure != nil {
+		l.onFailure(err)
+	}
+}
+
 func (l *IngressListener) targetAddress(inConn net.Conn) (string, error) {
 	if l.resolveTarget != nil {
 		return l.resolveTarget(inConn)
@@ -220,6 +238,7 @@ func (l *IngressListener) targetAddress(inConn net.Conn) (string, error) {
 
 func (l *IngressListener) handleConn(ctx context.Context, inConn net.Conn) {
 	defer func() { _ = inConn.Close() }()
+	defer recoverPanic(l.log, "ingress-conn", l.onPanic, "remote", inConn.RemoteAddr())
 
 	targetAddr, err := l.targetAddress(inConn)
 	if err != nil {
@@ -244,7 +263,7 @@ func (l *IngressListener) handleConn(ctx context.Context, inConn net.Conn) {
 			return
 		}
 		defer func() { _ = appConn.Close() }()
-		spliceConnections(inConn, inBuf, appConn)
+		spliceConnections(inConn, inBuf, appConn, l.onPanic)
 		return
 	}
 
@@ -295,7 +314,7 @@ func (l *IngressListener) handleConn(ctx context.Context, inConn net.Conn) {
 			}
 			_ = req.Body.Close()
 			if upgrade {
-				spliceConnections(inConn, inBuf, appConn)
+				spliceConnections(inConn, inBuf, appConn, l.onPanic)
 				return
 			}
 

@@ -10,6 +10,7 @@ import (
 	"compress/zlib"
 	"crypto/rand"
 	"io"
+	"log/slog"
 	"maps"
 	"net"
 	"net/http"
@@ -222,17 +223,24 @@ func closeWriteHalf(conn net.Conn) {
 	}
 }
 
-func spliceConnections(clientConn net.Conn, clientReader io.Reader, upstreamConn net.Conn) {
+func spliceConnections(clientConn net.Conn, clientReader io.Reader, upstreamConn net.Conn, onPanic func(string)) {
+	log := slog.With("component", "softprobe.splice")
 	done := make(chan struct{}, 2)
 	go func() {
+		defer func() {
+			closeWriteHalf(upstreamConn)
+			done <- struct{}{}
+		}()
+		defer recoverPanic(log, "splice-client-to-upstream", onPanic)
 		_, _ = io.Copy(upstreamConn, clientReader)
-		closeWriteHalf(upstreamConn)
-		done <- struct{}{}
 	}()
 	go func() {
+		defer func() {
+			closeWriteHalf(clientConn)
+			done <- struct{}{}
+		}()
+		defer recoverPanic(log, "splice-upstream-to-client", onPanic)
 		_, _ = io.Copy(clientConn, upstreamConn)
-		closeWriteHalf(clientConn)
-		done <- struct{}{}
 	}()
 	<-done
 	<-done
