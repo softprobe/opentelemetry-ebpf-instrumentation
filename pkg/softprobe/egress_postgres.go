@@ -449,12 +449,12 @@ func (h *PostgresProtocolHandler) handleSimpleQuery(
 		}
 		clientPort := remoteTCPPort(oc.ClientConn)
 		if (traceID != ([16]byte{}) || clientPort != 0) && h.exchangeCache != nil && !isSessionControlSQL(sqlText) {
-			h.exchangeCache.RecordDatabase(traceID, CapturedDatabaseExchange{
+			h.exchangeCache.recordDatabase(traceID, CapturedDatabaseExchange{
 				ClientPort: clientPort,
 				DBName:     state.dbName,
 				SQL:        sqlText,
 				Result:     res,
-			})
+			}, true)
 		}
 		h.exchangeCache.EndInFlightDB()
 		_, err = oc.ClientConn.Write(wireResp)
@@ -1376,19 +1376,14 @@ func parsePostgresParamDesc(payload []byte) []uint32 {
 }
 
 func resolveStatementParamOIDs(st *pgPreparedStmt) []uint32 {
-	maxPlaceholder := maxPostgresPlaceholder(st.sql)
-	count := max(len(st.paramOIDs), maxPlaceholder)
-	if count == 0 {
-		return nil
+	count := maxPostgresPlaceholder(st.sql)
+	if count <= len(st.paramOIDs) {
+		return st.paramOIDs
 	}
+	// Leave unknown OIDs at zero so pgx can encode each argument by its Go type.
+	// Advertising text here prevents pgx from binding integers on a cold replay.
 	out := make([]uint32, count)
-	for i := range count {
-		if i < len(st.paramOIDs) && st.paramOIDs[i] != 0 {
-			out[i] = st.paramOIDs[i]
-		} else {
-			out[i] = pgOIDText
-		}
-	}
+	copy(out, st.paramOIDs)
 	return out
 }
 

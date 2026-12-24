@@ -9,12 +9,14 @@ import (
 	"maps"
 	"net"
 	"net/netip"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/DataDog/go-sqllexer"
 	"github.com/hashicorp/golang-lru/v2/expirable"
 )
 
@@ -65,6 +67,7 @@ type capturedExchangeQueue struct {
 
 type capturedDatabaseItem struct {
 	ex       CapturedDatabaseExchange
+	pgSimple bool
 	consumed bool
 }
 
@@ -289,10 +292,14 @@ func appendBoundedRedisItem(q *capturedRedisQueue, entry *capturedRedisItem) *ca
 }
 
 func (c *HTTPExchangeCache) RecordDatabase(traceID [16]byte, ex CapturedDatabaseExchange) {
+	c.recordDatabase(traceID, ex, false)
+}
+
+func (c *HTTPExchangeCache) recordDatabase(traceID [16]byte, ex CapturedDatabaseExchange, pgSimple bool) {
 	if c == nil || (traceID == ([16]byte{}) && ex.ClientPort == 0) || strings.TrimSpace(ex.SQL) == "" {
 		return
 	}
-	entry := &capturedDatabaseItem{ex: cloneCapturedDatabaseExchange(ex)}
+	entry := &capturedDatabaseItem{ex: cloneCapturedDatabaseExchange(ex), pgSimple: pgSimple}
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -393,6 +400,37 @@ func matchDatabaseItemIndex(items []*capturedDatabaseItem, normHint string, isPr
 	return -1
 }
 
+// pgx simple protocol replaces each $n with a space-padded, quoted text value
+// or null. The Go probe sees the original query before this substitution.
+var pgxSimpleLiteral = regexp.MustCompile(`^ (?:'(?:[^']|'')*'|null) `)
+
+func matchesPGXSimpleQuery(query, wire string) bool {
+	lexer := sqllexer.New(query, sqllexer.WithDBMS(sqllexer.DBMSPostgres))
+	values := make(map[string]string)
+	for {
+		token := lexer.Scan()
+		switch token.Type {
+		case sqllexer.EOF:
+			return wire == "" && len(values) > 0
+		case sqllexer.ERROR, sqllexer.INCOMPLETE_STRING:
+			return false
+		case sqllexer.POSITIONAL_PARAMETER:
+			literal := pgxSimpleLiteral.FindString(wire)
+			if literal == "" || (values[token.Value] != "" && values[token.Value] != literal) {
+				return false
+			}
+			values[token.Value] = literal
+			wire = wire[len(literal):]
+		default:
+			var ok bool
+			wire, ok = strings.CutPrefix(wire, token.Value)
+			if !ok {
+				return false
+			}
+		}
+	}
+}
+
 func (c *HTTPExchangeCache) tryConsumeDatabase(traceID [16]byte, clientPort uint16, sqlHint, methodHint, pathHint string) (CapturedDatabaseExchange, bool) {
 	normHint := NormalizeSQL(sqlHint)
 	isPrepFallback := strings.EqualFold(strings.TrimSpace(methodHint), "PREPARED STATEMENT")
@@ -405,9 +443,22 @@ func (c *HTTPExchangeCache) tryConsumeDatabase(traceID [16]byte, clientPort uint
 			q.items = slices.DeleteFunc(q.items, func(it *capturedDatabaseItem) bool {
 				return it == nil || it.consumed
 			})
+			matchIdx := -1
+			if !isPrepFallback && strings.Contains(sqlHint, "$") {
+				matchIdx = slices.IndexFunc(q.items, func(item *capturedDatabaseItem) bool {
+					if clientPort != 0 && clientPort != item.ex.ClientPort {
+						return false
+					}
+					return NormalizeSQL(item.ex.SQL) == normHint ||
+						(item.pgSimple && matchesPGXSimpleQuery(sqlHint, item.ex.SQL))
+				})
+			}
+			if matchIdx < 0 {
+				matchIdx = matchDatabaseItemIndex(q.items, normHint, isPrepFallback, pathHint)
+			}
 			if len(q.items) == 0 {
 				c.db.Remove(traceID)
-			} else if matchIdx := matchDatabaseItemIndex(q.items, normHint, isPrepFallback, pathHint); matchIdx >= 0 {
+			} else if matchIdx >= 0 {
 				matched := q.items[matchIdx]
 				matched.consumed = true
 				q.items = slices.Delete(q.items, matchIdx, matchIdx+1)
