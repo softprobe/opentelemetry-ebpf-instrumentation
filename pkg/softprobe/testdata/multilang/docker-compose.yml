@@ -30,7 +30,7 @@ services:
         ipv4_address: 172.31.42.19
 
   multilang-backend:
-    image: sp-backend:local
+    image: ${SP_BACKEND_IMAGE:-sp-backend:local}
     container_name: multilang-backend
     ports:
       - "127.0.0.1:28090:8090"
@@ -180,18 +180,35 @@ services:
     depends_on:
       - multilang-node
 
+  multilang-fares:
+    container_name: multilang-fares
+    build:
+      context: ./go-app
+    command: ["fares"]
+    volumes:
+      - ${SP_XDG_ROOT:?use run-multilang-e2e.sh}/cert.pem:/cert.pem:ro
+      - ${SP_XDG_ROOT:?use run-multilang-e2e.sh}/key.pem:/key.pem:ro
+    networks:
+      multilang-net:
+        ipv4_address: 172.31.42.35
+
   multilang-go:
     build:
       context: ./go-app
     container_name: multilang-go
+    volumes:
+      - go-obi-ca:/run/obi:ro
     ports:
       - "127.0.0.1:28083:8083"
     extra_hosts:
+      - "multilang-fares:172.31.42.35"
       - "multilang-postgres:172.31.42.11"
       - "multilang-mysql:172.31.42.12"
       - "multilang-redis:172.31.42.13"
       - "multilang-backend:172.31.42.20"
     depends_on:
+      multilang-fares:
+        condition: service_started
       multilang-backend:
         condition: service_healthy
       multilang-postgres:
@@ -214,10 +231,15 @@ services:
     command: ["--config=/etc/obi/config.yaml"]
     volumes:
       - ./obi/go-obi.yaml:/etc/obi/config.yaml:ro
+      - go-obi-ca:/tmp
+      - ${SP_XDG_ROOT:?use run-multilang-e2e.sh}/cert.pem:/etc/ssl/certs/multilang-fares.pem:ro
       - /sys/fs/cgroup:/sys/fs/cgroup:rw
       - /sys/kernel/security:/sys/kernel/security:ro
     depends_on:
       - multilang-go
+
+volumes:
+  go-obi-ca:
 
 networks:
   multilang-net:

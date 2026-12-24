@@ -7,7 +7,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OBI_ROOT="$(cd "${SCRIPT_DIR}/../../../.." && pwd)"
 COMPOSE_PROJECT="${COMPOSE_PROJECT:-sp-obi-multilang}"
-SP_OBI_IMAGE="${SP_OBI_IMAGE:-sp-obi:multilang-test}"
+export SP_OBI_IMAGE="${SP_OBI_IMAGE:-sp-obi:multilang-test}"
 SP_BIN="${SP_BIN:-sp}"
 API_URL="${SP_API_URL:-http://127.0.0.1:28090}"
 ARTIFACT_DIR="${VERIFY_ARTIFACT_DIR:-/tmp/verify-arex-obi-multilang}"
@@ -15,17 +15,24 @@ KEEP_STACK="${KEEP_STACK:-0}"
 
 mkdir -p "${ARTIFACT_DIR}"
 SP_XDG_ROOT="$(mktemp -d)"
+export SP_XDG_ROOT
 
 COMPOSE=(docker compose -p "${COMPOSE_PROJECT}" -f "${SCRIPT_DIR}/docker-compose.yml")
 
 cleanup() {
-	rm -rf "${SP_XDG_ROOT}" >/dev/null 2>&1 || true
 	if [ "${KEEP_STACK}" = "1" ]; then
+		rm -rf "${SP_XDG_ROOT}"/{config,cache,data,state}
+		echo "Kept fixture certificates in ${SP_XDG_ROOT}"
 		return 0
 	fi
-	SP_OBI_IMAGE="${SP_OBI_IMAGE}" "${COMPOSE[@]}" down -v >/dev/null 2>&1 || true
+	"${COMPOSE[@]}" down -v >/dev/null 2>&1 || true
+	rm -rf "${SP_XDG_ROOT}"
 }
 trap cleanup EXIT
+
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 \
+	-subj /CN=multilang-fares -addext subjectAltName=DNS:multilang-fares \
+	-out "${SP_XDG_ROOT}/cert.pem" -keyout "${SP_XDG_ROOT}/key.pem"
 
 sp_cli() {
 	XDG_CONFIG_HOME="${SP_XDG_ROOT}/config" \
@@ -44,8 +51,8 @@ if ! docker image inspect "${SP_OBI_IMAGE}" >/dev/null 2>&1; then
 fi
 
 echo "Starting ${COMPOSE_PROJECT} stack..."
-SP_OBI_IMAGE="${SP_OBI_IMAGE}" "${COMPOSE[@]}" down -v >/dev/null 2>&1 || true
-SP_OBI_IMAGE="${SP_OBI_IMAGE}" "${COMPOSE[@]}" up -d --build
+"${COMPOSE[@]}" down -v >/dev/null 2>&1 || true
+"${COMPOSE[@]}" up -d --build
 
 wait_http_200() {
 	local url="$1"
@@ -71,8 +78,8 @@ wait_obi_attached() {
 	local i=0
 	while [ "${i}" -lt 60 ]; do
 		if docker exec "${container}" sh -c "grep -qi ':46A8 ' /proc/net/tcp /proc/net/tcp6 2>/dev/null && grep -qi ':46A9 ' /proc/net/tcp /proc/net/tcp6 2>/dev/null" && \
-			docker logs "${container}-obi" 2>&1 | grep -q "Attaching sock ops"; then
-			if [ "${container}" != "multilang-node" ] || docker logs "${container}-obi" 2>&1 | grep -q "Script successfully injected"; then
+			docker logs "${container}-obi" 2>&1 | grep "Attaching sock ops" >/dev/null; then
+			if [ "${container}" != "multilang-node" ] || docker logs "${container}-obi" 2>&1 | grep "Script successfully injected" >/dev/null; then
 				echo "READY: OBI dataplane and eBPF tracer attached in ${container}"
 				return 0
 			fi
@@ -102,9 +109,12 @@ done
 wait_obi_attached "multilang-py"
 wait_obi_attached "multilang-node"
 wait_obi_attached "multilang-go"
-sleep 2
-RECORD_START_RFC3339="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-sleep 1
+go_ca="$(docker exec multilang-go cat /etc/ssl/certs/sp-obi-ca.pem)"
+[[ "${go_ca}" == *"BEGIN CERTIFICATE"* ]]
+timestamp() {
+	python3 -c 'from datetime import datetime, timezone; print(datetime.now(timezone.utc).isoformat(timespec="milliseconds"))'
+}
+RECORD_START_RFC3339="$(timestamp)"
 
 echo "Sending 20 concurrent requests per service (60 total)..."
 req_tmp="$(mktemp -d)"
@@ -154,7 +164,7 @@ import json, sys
 try:
     d = json.load(sys.stdin).get("data") or {}
     items = d.get("items") or d.get("cases") or []
-    print(len(items))
+    print(sum(item.get("operationName") != "/healthz" for item in items))
 except Exception:
     print(0)
 ')"
@@ -187,7 +197,7 @@ import json, os
 
 def case_count(raw):
     d = json.loads(raw).get("data") or {}
-    return len(d.get("items") or d.get("cases") or [])
+    return sum(item.get("operationName") != "/healthz" for item in d.get("items") or d.get("cases") or [])
 
 apps = {
     "multilang-py": {
@@ -215,7 +225,7 @@ with open(sys.argv[1], "r", encoding="utf-8") as fh:
 expected = {
     "multilang-py": {"Database", "Redis"},
     "multilang-node": {"Database"},
-    "multilang-go": {"Database", "Redis"},
+    "multilang-go": {"Database", "Redis", "HttpClient"},
 }
 for app, req_cats in expected.items():
     if apps[app]["servletCaseCount"] < 20:
@@ -231,9 +241,10 @@ for app, req_cats in expected.items():
 print("PASS: all expected Servlet cases and Database/Redis operations recorded cleanly")
 PY
 
-echo "Stopping multilang-postgres, multilang-mysql, and multilang-redis..."
-docker stop multilang-postgres multilang-mysql multilang-redis >/dev/null
-docker inspect -f '{{.Name}} running={{.State.Running}}' multilang-postgres multilang-mysql multilang-redis | tee "${ARTIFACT_DIR}/offline-db-stopped.txt"
+RECORD_END_RFC3339="$(timestamp)"
+echo "Stopping the databases, Redis and HTTPS upstream..."
+docker stop multilang-postgres multilang-mysql multilang-redis multilang-fares >/dev/null
+docker inspect -f '{{.Name}} running={{.State.Running}}' multilang-postgres multilang-mysql multilang-redis multilang-fares | tee "${ARTIFACT_DIR}/offline-db-stopped.txt"
 
 if grep -v 'running=false' "${ARTIFACT_DIR}/offline-db-stopped.txt" >/dev/null; then
 	echo "FAIL: database container still running during offline replay" >&2
@@ -244,7 +255,7 @@ run_offline_replay() {
 	local app="$1"
 	local target_env="$2"
 	local run_out
-	run_out="$(sp_cli replay run --app "${app}" --env "${target_env}" --from "${RECORD_START_RFC3339}" --selection last-n --limit 50 --enable-mock --watch --json)"
+	run_out="$(sp_cli replay run --app "${app}" --env "${target_env}" --from "${RECORD_START_RFC3339}" --to "${RECORD_END_RFC3339}" --selection last-n --limit 50 --enable-mock --watch --json)"
 	local summary_json
 	summary_json="$(RUN_OUT="${run_out}" python3 -c '
 import json, os
@@ -272,19 +283,33 @@ py_report="$(run_offline_replay "multilang-py" "http://multilang-py:8081")"
 node_report="$(run_offline_replay "multilang-node" "http://multilang-node:8082")"
 go_report="$(run_offline_replay "multilang-go" "http://multilang-go:8083")"
 
-docker inspect -f '{{.Name}} running={{.State.Running}}' multilang-postgres multilang-mysql multilang-redis | tee "${ARTIFACT_DIR}/offline-db-stopped.txt"
+echo "Replaying with a new Go process and OBI sidecar while dependencies remain offline..."
+"${COMPOSE[@]}" stop multilang-go-obi multilang-go
+"${COMPOSE[@]}" up -d --no-deps --no-build --force-recreate multilang-go
+"${COMPOSE[@]}" up -d --no-deps --no-build --force-recreate multilang-go-obi
+wait_http_200 "http://127.0.0.1:28083/healthz" "multilang-go"
+wait_obi_attached "multilang-go"
+new_ca="$(docker exec multilang-go cat /etc/ssl/certs/sp-obi-ca.pem)"
+[[ "${new_ca}" == *"BEGIN CERTIFICATE"* && "${new_ca}" != "${go_ca}" ]] || {
+	echo "FAIL: Go did not receive a fresh OBI certificate" >&2
+	exit 1
+}
+go_cold_report="$(run_offline_replay "multilang-go" "http://multilang-go:8083")"
+
+docker inspect -f '{{.Name}} running={{.State.Running}}' multilang-postgres multilang-mysql multilang-redis multilang-fares | tee "${ARTIFACT_DIR}/offline-db-stopped.txt"
 if grep -v 'running=false' "${ARTIFACT_DIR}/offline-db-stopped.txt" >/dev/null; then
 	echo "FAIL: database container restarted unexpectedly during replay" >&2
 	exit 1
 fi
 
-PY_REP="${py_report}" NODE_REP="${node_report}" GO_REP="${go_report}" python3 -c '
+PY_REP="${py_report}" NODE_REP="${node_report}" GO_REP="${go_report}" GO_COLD_REP="${go_cold_report}" python3 -c '
 import json, os
 
 reports = {
     "multilang-py": json.loads(os.environ["PY_REP"]),
     "multilang-node": json.loads(os.environ["NODE_REP"]),
     "multilang-go": json.loads(os.environ["GO_REP"]),
+    "multilang-go-cold": json.loads(os.environ["GO_COLD_REP"]),
 }
 
 def extract_counts(doc):
@@ -332,19 +357,15 @@ with open(sys.argv[1], "r", encoding="utf-8") as fh:
     summary = json.load(fh)
 
 for app, stats in summary["apps"].items():
-    if stats["totalCaseCount"] < 20:
-        raise SystemExit(f"FAIL: {app} totalCaseCount={stats['totalCaseCount']} < 20")
+    if stats["passCaseCount"] != stats["totalCaseCount"]:
+        raise SystemExit(f"FAIL: {app} did not pass every selected case")
+    if stats["totalCaseCount"] != 20:
+        raise SystemExit(f"FAIL: {app} expected 20 replays, got {stats['totalCaseCount']}")
     if stats["failCaseCount"] != 0 or stats["errorCaseCount"] != 0:
         raise SystemExit(
             f"FAIL: {app} planId={stats['planId']} failCaseCount={stats['failCaseCount']} errorCaseCount={stats['errorCaseCount']}"
         )
 
-if summary["totalCaseCount"] < 60:
-    raise SystemExit(f"FAIL: totalCaseCount={summary['totalCaseCount']} < 60")
-if summary["failCaseCount"] != 0 or summary["errorCaseCount"] != 0:
-    raise SystemExit(
-        f"FAIL: aggregate failCaseCount={summary['failCaseCount']} errorCaseCount={summary['errorCaseCount']}"
-    )
 print(
     f"PASS: offline SQL and Redis replay succeeded across all 3 runtimes "
     f"(totalCaseCount={summary['totalCaseCount']}, passCaseCount={summary['passCaseCount']}, failCaseCount=0, errorCaseCount=0)"
