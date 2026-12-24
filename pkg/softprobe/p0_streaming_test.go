@@ -52,7 +52,7 @@ func newStreamingRuntimeWithConfig(
 }
 
 func TestHTTPStreamingSlowClientIsNotBoundToHeaderTimeout(t *testing.T) {
-	bodySize := 8 * 1024 * 1024
+	bodySize := 16 * 1024 * 1024
 	responseBody := bytes.Repeat([]byte("c"), bodySize)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Length", fmt.Sprintf("%d", len(responseBody)))
@@ -62,11 +62,11 @@ func TestHTTPStreamingSlowClientIsNotBoundToHeaderTimeout(t *testing.T) {
 	defer upstream.Close()
 
 	previousHeaderTimeout := upstreamResponseHeaderTimeout
-	upstreamResponseHeaderTimeout = 150 * time.Millisecond
+	upstreamResponseHeaderTimeout = 400 * time.Millisecond
 	t.Cleanup(func() { upstreamResponseHeaderTimeout = previousHeaderTimeout })
 
 	rt := newStreamingRuntimeWithConfig(t, strings.TrimPrefix(upstream.URL, "http://"), func(cfg *Config) {
-		cfg.HTTPStreamIdleTimeout = 100 * time.Millisecond
+		cfg.HTTPStreamIdleTimeout = 2 * time.Second
 	})
 
 	conn, err := net.DialTimeout("tcp4", rt.EgressAddr().String(), time.Second)

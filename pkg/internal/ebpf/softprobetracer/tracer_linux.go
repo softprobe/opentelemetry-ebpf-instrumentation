@@ -466,6 +466,13 @@ func (p *Tracer) syncConfiguredState() error {
 	}
 	appPorts := make(map[uint16]uint16, len(p.appPorts))
 	maps.Copy(appPorts, p.appPorts)
+	appPortOwners := make(map[uint16]uint32, len(p.appPortOwners))
+	for port, owners := range p.appPortOwners {
+		for owner := range owners {
+			appPortOwners[port] = uint32(owner)
+			break
+		}
+	}
 	p.portsMu.RUnlock()
 
 	if p.bpfObjects.SpExcludedPorts != nil {
@@ -480,8 +487,11 @@ func (p *Tracer) syncConfiguredState() error {
 	if p.bpfObjects.SpAppPorts != nil {
 		for appPort, targetPort := range appPorts {
 			ap := appPort
-			tp := targetPort
-			if err := p.bpfObjects.SpAppPorts.Update(&ap, &tp, ebpf.UpdateAny); err != nil {
+			val := BpfSpAppPortT{
+				TargetPort: targetPort,
+				OwnerTgid:  appPortOwners[appPort],
+			}
+			if err := p.bpfObjects.SpAppPorts.Update(&ap, &val, ebpf.UpdateAny); err != nil {
 				return fmt.Errorf("syncing sp_app_ports %d: %w", appPort, err)
 			}
 		}
