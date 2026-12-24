@@ -449,12 +449,12 @@ func (h *PostgresProtocolHandler) handleSimpleQuery(
 		}
 		clientPort := remoteTCPPort(oc.ClientConn)
 		if (traceID != ([16]byte{}) || clientPort != 0) && h.exchangeCache != nil && !isSessionControlSQL(sqlText) {
-			h.exchangeCache.RecordDatabase(traceID, CapturedDatabaseExchange{
+			h.exchangeCache.recordDatabase(traceID, CapturedDatabaseExchange{
 				ClientPort: clientPort,
 				DBName:     state.dbName,
 				SQL:        sqlText,
 				Result:     res,
-			})
+			}, true)
 		}
 		h.exchangeCache.EndInFlightDB()
 		_, err = oc.ClientConn.Write(wireResp)
@@ -1171,7 +1171,7 @@ func (h *PostgresProtocolHandler) queryDatabaseMock(
 		queryMocker.TargetResponse.SetAttribute(AttrLocalRelease, "1")
 	}
 
-	qRes, qErr := h.backendClient.QueryRecord(ctx, queryMocker, MockStrategyDatabase)
+	qRes, qErr := h.backendClient.QueryRecord(ctx, queryMocker, MockStrategyStrictMatch)
 	if qErr != nil {
 		if localIgnored {
 			h.stats.SkipMockForwards.Add(1)
@@ -1376,17 +1376,22 @@ func parsePostgresParamDesc(payload []byte) []uint32 {
 }
 
 func resolveStatementParamOIDs(st *pgPreparedStmt) []uint32 {
-	maxPlaceholder := maxPostgresPlaceholder(st.sql)
-	count := max(len(st.paramOIDs), maxPlaceholder)
+	count := max(len(st.paramOIDs), maxPostgresPlaceholder(st.sql))
 	if count == 0 {
 		return nil
+	}
+	// pgx encodes integers by Go type when its statement cache sees an unknown OID.
+	// Other clients such as asyncpg try to look up OID 0 on the offline server.
+	fallback := pgOIDText
+	if strings.HasPrefix(st.name, "stmtcache_") {
+		fallback = 0
 	}
 	out := make([]uint32, count)
 	for i := range count {
 		if i < len(st.paramOIDs) && st.paramOIDs[i] != 0 {
 			out[i] = st.paramOIDs[i]
 		} else {
-			out[i] = pgOIDText
+			out[i] = fallback
 		}
 	}
 	return out

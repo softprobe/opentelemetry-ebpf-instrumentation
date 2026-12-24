@@ -316,7 +316,7 @@ func TestPostgresSimpleAndExtendedOfflineReplay(t *testing.T) {
 		switch r.URL.Path {
 		case "/api/storage/record/query":
 			queryCount.Add(1)
-			assert.Equal(t, strconv.Itoa(int(MockStrategyDatabase)), r.Header.Get(HeaderMockStrategyCode))
+			assert.Equal(t, MockStrategyStrictMatch.HeaderValue(), r.Header.Get(HeaderMockStrategyCode))
 			raw, rErr := io.ReadAll(r.Body)
 			assert.NoError(t, rErr)
 			reqMocker := decodePostedMockerForTest(t, raw)
@@ -330,6 +330,7 @@ func TestPostgresSimpleAndExtendedOfflineReplay(t *testing.T) {
 					Rows:    [][]any{{"Grand Hyatt SFO"}},
 				}
 			} else {
+				assert.Equal(t, `["42","t"]`, reqMocker.TargetRequest.AttributeString(AttrDBParameters))
 				res = DatabaseResult{
 					Columns: pgCols,
 					Rows: [][]any{{
@@ -775,6 +776,7 @@ func TestMySQLServerFirstAndPreparedOfflineReplay(t *testing.T) {
 			raw, rErr := io.ReadAll(r.Body)
 			assert.NoError(t, rErr)
 			reqMocker := decodePostedMockerForTest(t, raw)
+			assert.Equal(t, MockStrategyTryFindLastValue.HeaderValue(), r.Header.Get(HeaderMockStrategyCode))
 			assert.Equal(t, "ota_mysql", reqMocker.TargetRequest.AttributeString(AttrDBName))
 
 			var res DatabaseResult

@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -15,11 +16,13 @@ import (
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 )
 
 type checkoutResponse struct {
+	Quote        string            `json:"quote"`
 	Service      string            `json:"service"`
 	ID           int64             `json:"id"`
 	Code         string            `json:"code"`
@@ -44,6 +47,14 @@ func envOr(key, fallback string) string {
 }
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "fares" {
+		http.HandleFunc("GET /fare", func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(rand.Text())
+		})
+		panic(http.ListenAndServeTLS(":8443", "/cert.pem", "/key.pem", nil))
+	}
+	client := &http.Client{Timeout: 5 * time.Second}
 	ctx := context.Background()
 
 	pgDSN := envOr("PG_DSN", "postgres://postgres:postgres@multilang-postgres:5432/traveldb?sslmode=disable")
@@ -96,10 +107,14 @@ func main() {
 			packageCents int
 			inStock      bool
 		)
+		args := []any{idVal}
+		if idVal%2 == 0 {
+			args = []any{pgx.QueryExecModeSimpleProtocol, idVal}
+		}
 		if qErr := pgPool.QueryRow(
 			reqCtx,
 			"SELECT id, code, title, price_cents, in_stock FROM catalog_items WHERE id = $1",
-			idVal,
+			args...,
 		).Scan(&itemID, &code, &title, &packageCents, &inStock); qErr != nil {
 			http.Error(w, fmt.Sprintf(`{"error":%q}`, qErr.Error()), http.StatusInternalServerError)
 			return
@@ -148,7 +163,25 @@ func main() {
 			notePtr = &v
 		}
 
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, fmt.Sprintf("https://multilang-fares:8443/fare?id=%d", idVal), nil)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		fare, err := client.Do(req)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer fare.Body.Close()
+		var quote string
+		if fare.StatusCode != http.StatusOK || json.NewDecoder(fare.Body).Decode(&quote) != nil || quote == "" {
+			http.Error(w, "invalid fare", http.StatusBadGateway)
+			return
+		}
+
 		resp := checkoutResponse{
+			Quote:        quote,
 			Service:      "multilang-go",
 			ID:           itemID,
 			Code:         code,
