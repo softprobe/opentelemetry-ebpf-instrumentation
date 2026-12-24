@@ -57,6 +57,8 @@ func TestApplySoftprobeRuntimeDefaultsEnabled(t *testing.T) {
 	assert.Equal(t, 524288, cfg.EBPF.SoftprobeCaptureMaxBytes)
 	assert.Equal(t, softprobe.DefaultIngressProxyPort, cfg.Softprobe.IngressProxyPort)
 	assert.Equal(t, softprobe.DefaultEgressProxyPort, cfg.Softprobe.EgressProxyPort)
+	assert.Equal(t, softprobe.DefaultFlushTimeout, cfg.Softprobe.FlushTimeout)
+	assert.Equal(t, softprobe.DefaultFlushTimeout, cfg.ShutdownTimeout)
 	assert.True(t, cfg.EBPF.TrackRequestHeaders)
 	assert.True(t, cfg.EBPF.PopulateTraceContext)
 	assert.Equal(t, config.ContextPropagationHeaders, cfg.EBPF.ContextPropagation)

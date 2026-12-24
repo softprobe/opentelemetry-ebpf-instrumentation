@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.opentelemetry.io/collector/pdata/pcommon"
@@ -47,7 +48,9 @@ type LogExporter struct {
 	ch             chan LogRecordInput
 	flushInterval  time.Duration
 	maxBatch       int
-	closeOnce      sync.Once
+	mu             sync.RWMutex
+	closed         bool
+	pending        atomic.Int64
 	done           chan struct{}
 	log            *slog.Logger
 }
@@ -103,11 +106,35 @@ func (l *LogExporter) Enqueue(rec LogRecordInput) bool {
 	if rec.Timestamp.IsZero() {
 		rec.Timestamp = time.Now()
 	}
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	if l.closed {
+		return false
+	}
+	l.pending.Add(1)
 	select {
 	case l.ch <- rec:
 		return true
 	default:
+		l.pending.Add(-1)
 		return false
+	}
+}
+
+func (l *LogExporter) Drain(ctx context.Context) (int, error) {
+	if l == nil {
+		return 0, nil
+	}
+	l.closeInput()
+	select {
+	case <-l.done:
+		remaining := int(l.pending.Load())
+		if remaining > 0 {
+			return remaining, fmt.Errorf("log exporter left %d records undelivered", remaining)
+		}
+		return 0, nil
+	case <-ctx.Done():
+		return int(l.pending.Load()), ctx.Err()
 	}
 }
 
@@ -115,15 +142,17 @@ func (l *LogExporter) Close(ctx context.Context) error {
 	if l == nil {
 		return nil
 	}
-	l.closeOnce.Do(func() {
+	_, err := l.Drain(ctx)
+	return err
+}
+
+func (l *LogExporter) closeInput() {
+	l.mu.Lock()
+	if !l.closed {
+		l.closed = true
 		close(l.ch)
-	})
-	select {
-	case <-l.done:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
 	}
+	l.mu.Unlock()
 }
 
 func (l *LogExporter) run() {
@@ -142,6 +171,8 @@ func (l *LogExporter) run() {
 		cancel()
 		if err != nil {
 			l.log.Debug("failed to export correlated app logs to vector", "error", err, "count", len(batch))
+		} else {
+			l.pending.Add(-int64(len(batch)))
 		}
 		batch = batch[:0]
 	}

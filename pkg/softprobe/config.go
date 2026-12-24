@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"time"
 )
 
 const (
@@ -18,6 +19,10 @@ const (
 	DefaultExcludeErrorResponses = true
 	DefaultIngressProxyPort      = 18088
 	DefaultEgressProxyPort       = 18089
+	DefaultFlushTimeout          = 30 * time.Second
+	DefaultOutputFormat          = "yaml"
+	OutputFormatYAML             = "yaml"
+	OutputFormatJSON             = "json"
 	EnvIngestionKey              = "SP_INGESTION_KEY"
 )
 
@@ -33,6 +38,10 @@ type Config struct {
 	IngressProxyPort      int
 	EgressProxyPort       int
 	MaxBodyBytes          int
+	RecordTimer           time.Duration
+	FlushTimeout          time.Duration
+	OutputDir             string
+	OutputFormat          string
 }
 
 func DefaultConfig() Config {
@@ -40,6 +49,8 @@ func DefaultConfig() Config {
 		RecordRate:            DefaultRecordRate,
 		ExcludeErrorResponses: DefaultExcludeErrorResponses,
 		MaxBodyBytes:          DefaultMaxBodyBytes,
+		FlushTimeout:          DefaultFlushTimeout,
+		OutputFormat:          DefaultOutputFormat,
 	}
 }
 
@@ -47,12 +58,30 @@ func (c Config) WithDefaults() Config {
 	if c.MaxBodyBytes == 0 {
 		c.MaxBodyBytes = DefaultMaxBodyBytes
 	}
+	if c.FlushTimeout == 0 {
+		c.FlushTimeout = DefaultFlushTimeout
+	}
+	c.OutputFormat = NormalizeOutputFormat(c.OutputFormat)
+	if c.OutputFormat == "" {
+		c.OutputFormat = DefaultOutputFormat
+	}
 	if strings.TrimSpace(c.IngestionKey) == "" {
 		c.IngestionKey = strings.TrimSpace(os.Getenv(EnvIngestionKey))
 	} else {
 		c.IngestionKey = strings.TrimSpace(c.IngestionKey)
 	}
 	return c
+}
+
+func NormalizeOutputFormat(format string) string {
+	return strings.ToLower(strings.TrimSpace(format))
+}
+
+func (c Config) EffectiveFlushTimeout() time.Duration {
+	if c.FlushTimeout > 0 {
+		return c.FlushTimeout
+	}
+	return DefaultFlushTimeout
 }
 
 func FormatBearerAuthHeader(key string) string {
@@ -98,7 +127,25 @@ func (c Config) Validate() error {
 	if err := validateHTTPURL("vector_logs_url", c.VectorLogsURL); err != nil {
 		return err
 	}
+	if c.RecordTimer < 0 {
+		return fmt.Errorf("softprobe record_timer must not be negative, got %s", c.RecordTimer)
+	}
+	if c.FlushTimeout < 0 {
+		return fmt.Errorf("softprobe flush_timeout must not be negative, got %s", c.FlushTimeout)
+	}
+	if err := validateOutputFormat(c.OutputFormat); err != nil {
+		return err
+	}
 	return nil
+}
+
+func validateOutputFormat(format string) error {
+	switch NormalizeOutputFormat(format) {
+	case "", OutputFormatYAML, OutputFormatJSON:
+		return nil
+	default:
+		return fmt.Errorf("softprobe output_format must be %q or %q, got %q", OutputFormatYAML, OutputFormatJSON, format)
+	}
 }
 
 func validateTCPPort(field string, port int) error {

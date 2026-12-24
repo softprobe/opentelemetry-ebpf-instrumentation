@@ -2679,6 +2679,27 @@
           "minimum": 1,
           "default": 262144,
           "description": "Maximum captured body payload size in bytes."
+        },
+        "record_timer": {
+          "type": "string",
+          "default": "0s",
+          "description": "Optional one-shot recording duration. When greater than 0s, OBI records for this duration and then exits gracefully."
+        },
+        "flush_timeout": {
+          "type": "string",
+          "default": "30s",
+          "description": "Maximum time to wait for buffered Softprobe logs and local test cases to flush during shutdown."
+        },
+        "output_dir": {
+          "type": "string",
+          "default": "",
+          "description": "Optional directory for exporting recorded Softprobe test cases as local files."
+        },
+        "output_format": {
+          "type": "string",
+          "enum": ["yaml", "json"],
+          "default": "yaml",
+          "description": "Serialization format for locally exported Softprobe test cases."
         }
       }
     }

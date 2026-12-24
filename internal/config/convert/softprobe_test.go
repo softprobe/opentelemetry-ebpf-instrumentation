@@ -5,6 +5,7 @@ package convert // import "go.opentelemetry.io/obi/internal/config/convert"
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -30,6 +31,8 @@ func TestSoftprobeV2DefaultsAndRoundTrip(t *testing.T) {
 	require.Equal(t, want, cfg.Softprobe)
 	require.True(t, cfg.Softprobe.ExcludeErrorResponses)
 	require.Equal(t, 262144, cfg.Softprobe.MaxBodyBytes)
+	require.Equal(t, softprobe.DefaultFlushTimeout, cfg.Softprobe.FlushTimeout)
+	require.Equal(t, softprobe.DefaultOutputFormat, cfg.Softprobe.OutputFormat)
 
 	cfg.Softprobe.VectorLogsURL = "http://vector:8686/logs"
 	cfg.Softprobe.IngestionKey = "spk_test_roundtrip_123"
@@ -39,9 +42,15 @@ func TestSoftprobeV2DefaultsAndRoundTrip(t *testing.T) {
 	cfg.Softprobe.IngressProxyPort = 18081
 	cfg.Softprobe.EgressProxyPort = 18082
 	cfg.Softprobe.MaxBodyBytes = 524288
+	cfg.Softprobe.RecordTimer = 5 * time.Second
+	cfg.Softprobe.FlushTimeout = 15 * time.Second
+	cfg.Softprobe.OutputDir = "./cases"
+	cfg.Softprobe.OutputFormat = softprobe.OutputFormatJSON
 
 	_, exported := RuntimeToV2(cfg)
 	require.NotNil(t, exported.Softprobe)
+	require.Equal(t, schema.Duration(5*time.Second), exported.Softprobe.RecordTimer)
+	require.Equal(t, schema.Duration(15*time.Second), exported.Softprobe.FlushTimeout)
 	roundTrip, err := V2ToRuntime(exported)
 	require.NoError(t, err)
 	require.Equal(t, cfg.Softprobe, roundTrip.Softprobe)
@@ -67,6 +76,9 @@ func TestSoftprobeV2Validation(t *testing.T) {
 		"backend_url: ftp://invalid.example.com",
 		"vector_logs_url: ://bad-url",
 		"exclude_error_responses: null",
+		"record_timer: -1s",
+		"flush_timeout: -1s",
+		"output_format: toml",
 	} {
 		t.Run(field, func(t *testing.T) {
 			body := "      enabled: true\n      " + field + "\n"
@@ -85,6 +97,24 @@ func TestDisabledSoftprobeV2SkipsRuntimeValidation(t *testing.T) {
 	cfg, err := V2ToRuntime(ext)
 	require.NoError(t, err)
 	require.False(t, cfg.Softprobe.Enabled)
+}
+
+func TestSoftprobeV2LocalRecordingOptions(t *testing.T) {
+	_, ext, err := schema.ParseStandaloneYAML([]byte(softprobeYAML(`
+      enabled: true
+      app_id: travel-ota
+      record_timer: 5s
+      flush_timeout: 12s
+      output_dir: ./cases
+      output_format: JSON
+`)))
+	require.NoError(t, err)
+	cfg, err := V2ToRuntime(ext)
+	require.NoError(t, err)
+	require.Equal(t, 5*time.Second, cfg.Softprobe.RecordTimer)
+	require.Equal(t, 12*time.Second, cfg.Softprobe.FlushTimeout)
+	require.Equal(t, "./cases", cfg.Softprobe.OutputDir)
+	require.Equal(t, softprobe.OutputFormatJSON, cfg.Softprobe.OutputFormat)
 }
 
 func TestSoftprobeV2IngestionKeyEnvFallback(t *testing.T) {

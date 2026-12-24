@@ -261,6 +261,56 @@ func TestLogExporterAgentSourceExplicitReplayIDAndSpanEnricherEmission(t *testin
 	assert.Equal(t, "softprobe recorded HttpClient /ndc/v21.3/airshopping", records[2].Body().Str())
 }
 
+func TestLogExporterDrainReportsRemainingWhenBackendSlow(t *testing.T) {
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-release
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	defer close(release)
+
+	reg := NewReplayRegistry(16, time.Minute)
+	exp := NewLogExporter(Config{
+		Enabled:       true,
+		AppID:         "travel-ota",
+		VectorLogsURL: srv.URL + "/v1/logs",
+	}, reg, WithLogFlushInterval(time.Hour))
+	require.NotNil(t, exp)
+
+	for i := range 2 {
+		assert.True(t, exp.Enqueue(LogRecordInput{
+			TraceID:      [16]byte{byte(i + 1), 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
+			SpanID:       [8]byte{1, 2, 3, 4, 5, 6, 7, 8},
+			SeverityText: "INFO",
+			Body:         "slow backend log line",
+		}))
+	}
+
+	drainCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		select {
+		case <-started:
+			cancel()
+		case <-time.After(2 * time.Second):
+		}
+	}()
+
+	remaining, err := exp.Drain(drainCtx)
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Equal(t, 2, remaining)
+	assert.False(t, exp.Enqueue(LogRecordInput{
+		TraceID: [16]byte{9, 9, 9, 9, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12},
+		Body:    "late log",
+	}))
+}
+
 func TestLogExporterSendsAuthorizationHeaderForIngestionKey(t *testing.T) {
 	authHeaderCh := make(chan string, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

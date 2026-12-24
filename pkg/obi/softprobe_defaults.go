@@ -26,6 +26,9 @@ func (c *Config) ApplySoftprobeRuntimeDefaults() {
 	}
 
 	c.Softprobe = c.Softprobe.WithDefaults()
+	if c.ShutdownTimeout < c.Softprobe.EffectiveFlushTimeout() {
+		c.ShutdownTimeout = c.Softprobe.EffectiveFlushTimeout()
+	}
 	if c.Softprobe.IngressProxyPort == 0 {
 		if c.Softprobe.EgressProxyPort == softprobe.DefaultIngressProxyPort {
 			c.Softprobe.IngressProxyPort = softprobe.DefaultEgressProxyPort

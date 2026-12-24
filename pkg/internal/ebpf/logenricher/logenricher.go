@@ -176,8 +176,9 @@ func (p *Tracer) AddCloser(c ...io.Closer) {
 func (p *Tracer) Close() error {
 	p.asyncWriter.Close()
 	if p.softprobeLogs != nil {
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		_ = p.softprobeLogs.Close(shutdownCtx)
+		flushTimeout := p.cfg.Softprobe.EffectiveFlushTimeout()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), flushTimeout)
+		_, _ = p.softprobeLogs.Drain(shutdownCtx)
 		cancel()
 	}
 	p.fdCache.Purge()

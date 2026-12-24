@@ -17,6 +17,7 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	otelsdk "go.opentelemetry.io/otel/sdk"
 
@@ -105,12 +106,20 @@ func main() {
 	lvl.Set(slog.LevelInfo)
 
 	configPath := flag.String("config", "", "path to the configuration file")
+	recordTimer := flag.Duration("record-timer", 0, "optional Softprobe one-shot recording duration before graceful exit")
+	outputDir := flag.String("output-dir", "", "optional directory for exporting recorded Softprobe test cases")
 	flag.Parse()
 
 	if cfg := os.Getenv("OTEL_EBPF_CONFIG_PATH"); cfg != "" {
 		configPath = &cfg
 	}
 	config, configVersion, configData := loadConfig(configPath)
+	if *recordTimer > 0 {
+		config.Softprobe.RecordTimer = *recordTimer
+	}
+	if *outputDir != "" {
+		config.Softprobe.OutputDir = *outputDir
+	}
 	config.ApplySoftprobeRuntimeDefaults()
 	if err := lvl.UnmarshalText([]byte(config.LogLevel)); err != nil {
 		slog.Error("unknown log level specified, choices are [DEBUG, INFO, WARN, ERROR]", "error", err)
@@ -169,7 +178,13 @@ func main() {
 	// Adding shutdown hook for graceful stop.
 	// We must register the hook before we launch the pipe build, otherwise we won't clean up if the
 	// child process isn't found.
-	ctx, _ := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGINT, syscall.SIGTERM)
+	signalCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGINT, syscall.SIGTERM)
+	defer stopSignals()
+	ctx, cancelRecordTimer := withRecordTimer(signalCtx, config.Softprobe.RecordTimer)
+	defer cancelRecordTimer()
+	if config.Softprobe.RecordTimer > 0 {
+		slog.Info("softprobe record timer enabled", "duration", config.Softprobe.RecordTimer)
+	}
 	var opts []instrumenter.Option
 	if configVersion == configVersionV2 && configPath != nil && *configPath != "" && config.Enabled(obi.FeatureAppO11y) {
 		updater := discover.NewCriteriaUpdater(config)
@@ -192,4 +207,11 @@ func main() {
 		os.Exit(-1)
 	}
 	slog.Info("OpenTelemetry eBPF Instrumentation successfully exiting")
+}
+
+func withRecordTimer(parent context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	if d <= 0 {
+		return context.WithCancel(parent)
+	}
+	return context.WithTimeout(parent, d)
 }

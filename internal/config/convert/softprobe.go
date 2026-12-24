@@ -21,6 +21,8 @@ func defaultSoftprobeExtension() *schema.Softprobe {
 		RecordRate:            softprobe.DefaultRecordRate,
 		ExcludeErrorResponses: &excludeErrors,
 		MaxBodyBytes:          softprobe.DefaultMaxBodyBytes,
+		FlushTimeout:          schema.Duration(softprobe.DefaultFlushTimeout),
+		OutputFormat:          softprobe.DefaultOutputFormat,
 	}
 }
 
@@ -42,6 +44,10 @@ func softprobeExtension(cfg softprobe.Config) *schema.Softprobe {
 		IngressProxyPort:      cfg.IngressProxyPort,
 		EgressProxyPort:       cfg.EgressProxyPort,
 		MaxBodyBytes:          cfg.MaxBodyBytes,
+		RecordTimer:           schema.Duration(cfg.RecordTimer),
+		FlushTimeout:          schema.Duration(cfg.FlushTimeout),
+		OutputDir:             cfg.OutputDir,
+		OutputFormat:          cfg.OutputFormat,
 	}
 }
 
@@ -71,6 +77,10 @@ func applyV2Softprobe(cfg *obi.Config, src *schema.Softprobe, complete bool) err
 		IngressProxyPort:      src.IngressProxyPort,
 		EgressProxyPort:       src.EgressProxyPort,
 		MaxBodyBytes:          src.MaxBodyBytes,
+		RecordTimer:           src.RecordTimer.TimeDuration(),
+		FlushTimeout:          src.FlushTimeout.TimeDuration(),
+		OutputDir:             src.OutputDir,
+		OutputFormat:          src.OutputFormat,
 	}
 	if !complete {
 		resolved = resolved.WithDefaults()
@@ -81,6 +91,10 @@ func applyV2Softprobe(cfg *obi.Config, src *schema.Softprobe, complete bool) err
 		resolved.IngestionKey = strings.TrimSpace(os.Getenv(softprobe.EnvIngestionKey))
 	} else {
 		resolved.IngestionKey = strings.TrimSpace(resolved.IngestionKey)
+	}
+	resolved.OutputFormat = softprobe.NormalizeOutputFormat(resolved.OutputFormat)
+	if resolved.OutputFormat == "" {
+		resolved.OutputFormat = softprobe.DefaultOutputFormat
 	}
 
 	if err := resolved.Validate(); err != nil {

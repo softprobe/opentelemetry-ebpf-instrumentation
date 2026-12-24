@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"maps"
 	"math"
@@ -47,17 +48,23 @@ type SpanEnricher struct {
 	replayRegistry *ReplayRegistry
 	exchangeCache  *HTTPExchangeCache
 	logExporter    *LogExporter
+	fileExporter   *FileExporter
 	mu             sync.Mutex
 	segments       *expirable.LRU[[16]byte, segmentEntry]
 }
 
 func NewSpanEnricher(cfg Config, replayRegistry *ReplayRegistry) *SpanEnricher {
 	normalized := cfg.WithDefaults()
+	var fileExporter *FileExporter
+	if normalized.Enabled && strings.TrimSpace(normalized.OutputDir) != "" {
+		fileExporter = NewFileExporter(normalized.OutputDir, normalized.OutputFormat)
+	}
 	return &SpanEnricher{
 		cfg:            normalized,
 		replayRegistry: replayRegistry,
 		exchangeCache:  SharedDataplaneBridge().ExchangeCache(),
 		logExporter:    NewLogExporter(normalized, replayRegistry),
+		fileExporter:   fileExporter,
 		segments:       expirable.NewLRU[[16]byte, segmentEntry](defaultSegmentCacheSize, nil, defaultSegmentCacheTTL),
 	}
 }
@@ -82,10 +89,21 @@ func (e *SpanEnricher) SetLogExporter(exp *LogExporter) {
 }
 
 func (e *SpanEnricher) Close(ctx context.Context) error {
-	if e == nil || e.logExporter == nil {
+	if e == nil {
 		return nil
 	}
-	return e.logExporter.Close(ctx)
+	var errs []error
+	if e.fileExporter != nil {
+		if err := e.fileExporter.Close(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if e.logExporter != nil {
+		if err := e.logExporter.Close(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func (e *SpanEnricher) AppID() string {
@@ -234,6 +252,9 @@ func (e *SpanEnricher) EnrichSpan(span *request.Span, traceID [16]byte, spanID [
 	attrs, err := BuildOTLPSpanAttributes(mocker)
 	if err != nil {
 		return EnrichResult{IsEntryPoint: isServerHTTP}
+	}
+	if e.fileExporter != nil {
+		e.fileExporter.Enqueue(mocker)
 	}
 	if e.logExporter != nil {
 		e.logExporter.Enqueue(LogRecordInput{

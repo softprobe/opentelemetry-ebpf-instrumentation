@@ -6,6 +6,7 @@ package otel // import "go.opentelemetry.io/obi/pkg/export/otel"
 import (
 	"context"
 	"log/slog"
+	"strings"
 	"time"
 
 	expirable2 "github.com/hashicorp/golang-lru/v2/expirable"
@@ -65,12 +66,19 @@ func TracesReceiver(
 	input *msg.Queue[[]request.Span],
 ) swarm.InstanceFunc {
 	return func(_ context.Context) (swarm.RunFunc, error) {
-		if !cfg.Enabled() {
+		if !cfg.Enabled() && !softprobeLocalOutputEnabled(ctxInfo) {
 			return swarm.EmptyRunFunc()
 		}
 		tr := makeTracesReceiver(cfg, spanMetricsEnabled, ctxInfo, selectorCfg, input)
 		return tr.provideLoop, nil
 	}
+}
+
+func softprobeLocalOutputEnabled(ctxInfo *global.ContextInfo) bool {
+	if ctxInfo == nil || !ctxInfo.SoftprobeConfig.Enabled {
+		return false
+	}
+	return strings.TrimSpace(ctxInfo.SoftprobeConfig.OutputDir) != ""
 }
 
 type tracesOTELReceiver struct {
@@ -125,6 +133,9 @@ func (tr *tracesOTELReceiver) processSpans(ctx context.Context, exp tracesExport
 				tr.selectorCfg.SelectionCfg,
 				tr.softprobeEnricher,
 				tr.ctxInfo.ExtraResourceAttributes...)
+			if exp == nil {
+				continue
+			}
 			err := exp.ConsumeTraces(ctx, traces)
 			if err != nil {
 				// We can't do if errors.Is(err, queue.ErrQueueIsFull), since the queue package is internal
@@ -141,21 +152,24 @@ func (tr *tracesOTELReceiver) processSpans(ctx context.Context, exp tracesExport
 }
 
 func (tr *tracesOTELReceiver) provideLoop(ctx context.Context) {
+	if !tr.cfg.Enabled() {
+		tr.provideSoftprobeLocalLoop(ctx)
+		return
+	}
 	exp, err := getTracesExporter(ctx, tr.cfg, tr.ctxInfo.Metrics)
 	if err != nil {
+		tr.closeSoftprobeEnricher(context.Background())
 		slog.Error("error creating traces exporter", "error", err)
 		return
 	}
 	defer func() {
-		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultTraceShutdownTimeout)
-		defer cancel()
-		if tr.softprobeEnricher != nil {
-			_ = tr.softprobeEnricher.Close(shutdownCtx)
-		}
+		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), tr.shutdownTimeout())
 		err := exp.Shutdown(shutdownCtx)
+		cancel()
 		if err != nil {
 			slog.Error("error shutting down traces exporter", "error", err)
 		}
+		tr.closeSoftprobeEnricher(ctx)
 	}()
 	err = exp.Start(ctx)
 	if err != nil {
@@ -173,4 +187,40 @@ func (tr *tracesOTELReceiver) provideLoop(ctx context.Context) {
 	swarms.ForEachInput(ctx, tr.input, otlog().Debug, func(spans []request.Span) {
 		tr.processSpans(ctx, exp, spans, traceAttrs, sampler)
 	})
+}
+
+func (tr *tracesOTELReceiver) provideSoftprobeLocalLoop(ctx context.Context) {
+	defer tr.closeSoftprobeEnricher(ctx)
+
+	traceAttrs, err := tr.getConstantAttributes()
+	if err != nil {
+		slog.Error("error selecting user trace attributes", "error", err)
+		return
+	}
+
+	sampler := tr.cfg.SamplerConfig.Implementation()
+	swarms.ForEachInput(ctx, tr.input, otlog().Debug, func(spans []request.Span) {
+		tr.processSpans(ctx, nil, spans, traceAttrs, sampler)
+	})
+}
+
+func (tr *tracesOTELReceiver) closeSoftprobeEnricher(ctx context.Context) {
+	if tr.softprobeEnricher == nil {
+		return
+	}
+	shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), tr.shutdownTimeout())
+	defer cancel()
+	if err := tr.softprobeEnricher.Close(shutdownCtx); err != nil {
+		slog.Warn("error flushing softprobe enricher", "error", err)
+	}
+}
+
+func (tr *tracesOTELReceiver) shutdownTimeout() time.Duration {
+	timeout := defaultTraceShutdownTimeout
+	if tr.ctxInfo != nil && tr.ctxInfo.SoftprobeConfig.Enabled {
+		if flushTimeout := tr.ctxInfo.SoftprobeConfig.EffectiveFlushTimeout(); flushTimeout > timeout {
+			timeout = flushTimeout
+		}
+	}
+	return timeout
 }

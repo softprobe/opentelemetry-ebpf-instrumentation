@@ -403,10 +403,18 @@ func (r *Runtime) Close() error {
 	})
 	r.wg.Wait()
 	if closeBackend {
+		remaining := 0
+		var flushErr error
 		if r.logExporter != nil {
-			closeCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-			_ = r.logExporter.Close(closeCtx)
+			flushTimeout := r.cfg.EffectiveFlushTimeout()
+			flushCtx, cancel := context.WithTimeout(context.Background(), flushTimeout)
+			remaining, flushErr = r.logExporter.Drain(flushCtx)
 			cancel()
+		}
+		if flushErr != nil || remaining > 0 {
+			r.log.Warn("softprobe shutdown flush incomplete", "remaining", remaining, "error", flushErr)
+		} else {
+			r.log.Info("softprobe shutdown flush complete", "remaining", remaining)
 		}
 		if r.backendClient != nil {
 			r.backendClient.Close()
