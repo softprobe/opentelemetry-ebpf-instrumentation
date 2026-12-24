@@ -40,5 +40,5 @@ Wait for OBI to write the certificate and attach before the first HTTPS request.
 1. Live recording sends 20 concurrent requests per runtime, totaling 60 requests, through `sp-obi` against live `multilang-postgres`, `multilang-mysql`, and `multilang-redis` containers.
 2. Go uses pgx prepared statements for odd IDs and the simple protocol for even IDs. The runner checks the recorded HTTP, database and Redis operations in `multilang-ops.json`.
 3. The runner stops all three data stores and the HTTPS fare service and records `running=false` in `offline-db-stopped.txt`.
-4. `sp replay run --enable-mock --watch` replays the 60 cases in the original processes and saves the results in `multilang-replay.json`.
+4. `sp replay run --enable-mock --watch` replays the 60 cases in the original processes. The runner reads each plan with `sp replay statistics` and saves the results in `multilang-replay.json`.
 5. The runner recreates both Go and OBI, checks that the public CA changed and replays the same 20 Go cases with empty connection pools and no cached statement descriptions. All 80 replays must pass.

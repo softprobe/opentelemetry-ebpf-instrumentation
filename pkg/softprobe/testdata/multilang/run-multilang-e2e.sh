@@ -256,26 +256,21 @@ run_offline_replay() {
 	local target_env="$2"
 	local run_out
 	run_out="$(sp_cli replay run --app "${app}" --env "${target_env}" --from "${RECORD_START_RFC3339}" --to "${RECORD_END_RFC3339}" --selection last-n --limit 50 --enable-mock --watch --json)"
-	local summary_json
-	summary_json="$(RUN_OUT="${run_out}" python3 -c '
-import json, os
-last_doc = None
-for line in os.environ["RUN_OUT"].splitlines():
-    line = line.strip()
-    if not line.startswith("{"):
-        continue
-    doc = json.loads(line)
-    data = doc.get("data") or {}
-    if "totalCaseCount" in data or (isinstance(data.get("body"), dict) and "totalCaseCount" in data["body"]):
-        last_doc = doc
-if last_doc is not None:
-    print(json.dumps(last_doc))
-')"
-	if [ -z "${summary_json}" ]; then
-		echo "FAIL: missing terminal replay statistics from replay run for ${app}: ${run_out}" >&2
-		return 1
-	fi
-	printf '%s\n' "${summary_json}"
+	# The final progress event can report 100% before plan statistics are available.
+	local plan_id summary
+	plan_id="$(python3 -c 'import json, sys; print(json.loads(sys.stdin.readline())["data"]["replayPlanId"])' <<< "${run_out}")"
+	for _ in {1..30}; do
+		if summary="$(sp_cli replay statistics "${plan_id}" --app "${app}" --json)" &&
+			python3 -c 'import json, sys
+row = json.load(sys.stdin)["data"]
+sys.exit(0 if row["status"] == 2 and row["waitCaseCount"] == 0 else 1)' <<< "${summary}"; then
+			printf '%s\n' "${summary}"
+			return 0
+		fi
+		sleep 1
+	done
+	echo "FAIL: replay statistics did not settle for ${app} plan ${plan_id}: ${summary}" >&2
+	return 1
 }
 
 echo "Running offline replay against stopped database and cache containers..."
