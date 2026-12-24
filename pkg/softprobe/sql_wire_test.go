@@ -402,11 +402,6 @@ func TestPostgresSimpleAndExtendedOfflineReplay(t *testing.T) {
 		clientOffset += uint64(n)
 	}
 
-	writeTracked(liveTraceID, buildPGSSLRequestFrame())
-	sslResp, err := br.ReadByte()
-	require.NoError(t, err)
-	require.Equal(t, byte('N'), sslResp)
-
 	writeTracked(liveTraceID, buildPGStartupFrame("traveldb", "postgres"))
 	startupReply := readPGUntilReadyForQuery(t, br)
 	require.NotEmpty(t, startupReply)
@@ -519,12 +514,6 @@ func TestPostgresSimpleAndExtendedOfflineReplay(t *testing.T) {
 		ByteOffset: 0,
 		TraceID:    replayTraceID,
 	})
-	_, err = offlineConn.Write(buildPGSSLRequestFrame())
-	require.NoError(t, err)
-	b, err := offlineBR.ReadByte()
-	require.NoError(t, err)
-	require.Equal(t, byte('N'), b)
-
 	_, err = offlineConn.Write(buildPGStartupFrame("traveldb", "postgres"))
 	require.NoError(t, err)
 	offlineStartup := readPGUntilReadyForQuery(t, offlineBR)

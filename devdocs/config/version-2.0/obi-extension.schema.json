@@ -2718,6 +2718,60 @@
           "maxItems": 1024,
           "default": [],
           "description": "Additional destination ports excluded from Softprobe interception in addition to proxy and loopback control-plane ports."
+        },
+        "http_stream_idle_timeout": {
+          "type": "string",
+          "default": "60s",
+          "description": "Idle timeout for streaming HTTP request/response bodies. Slow but progressing clients are not canceled; stalled traffic is aborted after this duration."
+        },
+        "tls_intercept": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "TLS interception policy. By default TLS connections are passed through end to end unless explicitly allowlisted.",
+          "properties": {
+            "mode": {
+              "type": "string",
+              "enum": ["allowlist", "all"],
+              "default": "allowlist",
+              "description": "allowlist intercepts only hosts matching hosts; all intercepts every TLS connection on ports except passthrough_hosts."
+            },
+            "hosts": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "default": [],
+              "description": "Exact hostnames, IP addresses, or *.example.com wildcard patterns eligible for TLS interception."
+            },
+            "ports": {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 65535
+              },
+              "default": [443],
+              "description": "Destination ports eligible for TLS interception."
+            },
+            "passthrough_hosts": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "default": [],
+              "description": "Host patterns that are always passed through raw, taking precedence over hosts and mode."
+            },
+            "ca_cert_file": {
+              "type": "string",
+              "default": "",
+              "description": "Optional persistent CA certificate PEM path used for TLS interception; must be paired with ca_key_file."
+            },
+            "ca_key_file": {
+              "type": "string",
+              "default": "",
+              "description": "Optional persistent CA private key PEM path used for TLS interception; must be paired with ca_cert_file."
+            }
+          }
         }
       }
     }

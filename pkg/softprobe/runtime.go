@@ -119,6 +119,8 @@ type Runtime struct {
 	cfg                 Config
 	caCertPath          string
 	ca                  *EphemeralCA
+	caPersistent        bool
+	caLastError         string
 	replayRegistry      *ReplayRegistry
 	bridge              *DataplaneBridge
 	backendClient       *BackendClient
@@ -140,23 +142,25 @@ type Runtime struct {
 	dialRaw             func(ctx context.Context, network, address string) (net.Conn, error)
 	log                 *slog.Logger
 
-	mu                  sync.Mutex
-	egressLns           []net.Listener
-	activeConns         map[net.Conn]struct{}
-	closing             bool
-	proxyHealthy        bool
-	fuseOpen            bool
-	panicTimes          []time.Time
-	failOpenTransitions uint64
-	panicCount          uint64
-	lastHeartbeat       time.Time
-	lastUnhealthyReason string
-	unknownMu           sync.Mutex
-	unknownProtocols    map[string]*UnknownProtocolObservation
-	wg                  sync.WaitGroup
-	stopOnce            sync.Once
-	stopped             chan struct{}
-	wroteCAFile         bool
+	mu                    sync.Mutex
+	egressLns             []net.Listener
+	activeConns           map[net.Conn]struct{}
+	closing               bool
+	proxyHealthy          bool
+	fuseOpen              bool
+	panicTimes            []time.Time
+	failOpenTransitions   uint64
+	panicCount            uint64
+	failOpenSince         time.Time
+	activeConnsAtFailOpen int
+	lastHeartbeat         time.Time
+	lastUnhealthyReason   string
+	unknownMu             sync.Mutex
+	unknownProtocols      map[string]*UnknownProtocolObservation
+	wg                    sync.WaitGroup
+	stopOnce              sync.Once
+	stopped               chan struct{}
+	wroteCAFile           bool
 }
 
 func NewRuntime(cfg Config, opts ...RuntimeOption) (*Runtime, error) {
@@ -192,11 +196,13 @@ func NewRuntime(cfg Config, opts ...RuntimeOption) (*Runtime, error) {
 		rt.logExporter = NewLogExporter(rt.cfg, rt.replayRegistry)
 	}
 
-	ca, err := NewEphemeralCA()
+	ca, persistent, caErr, err := initRuntimeCA(rt.cfg.TLSIntercept, rt.log)
 	if err != nil {
 		return nil, err
 	}
 	rt.ca = ca
+	rt.caPersistent = persistent
+	rt.caLastError = caErr
 
 	httpOpts := make([]HTTPHandlerOption, 0, len(rt.httpOpts)+2)
 	httpOpts = append(httpOpts, WithHTTPExchangeCache(rt.bridge.ExchangeCache()))
@@ -284,6 +290,27 @@ func NewRuntime(cfg Config, opts ...RuntimeOption) (*Runtime, error) {
 	}
 
 	return rt, nil
+}
+
+func initRuntimeCA(cfg TLSInterceptConfig, log *slog.Logger) (*EphemeralCA, bool, string, error) {
+	if cfg.CACertFile != "" && cfg.CAKeyFile != "" {
+		ca, err := LoadOrCreateCA(cfg.CACertFile, cfg.CAKeyFile)
+		if err == nil {
+			return ca, true, "", nil
+		}
+		log.Error("failed loading persistent softprobe TLS CA; falling back to ephemeral CA",
+			"cert_file", cfg.CACertFile, "key_file", cfg.CAKeyFile, "error", err)
+		ephemeral, fallbackErr := NewEphemeralCA()
+		if fallbackErr != nil {
+			return nil, false, err.Error(), fallbackErr
+		}
+		return ephemeral, false, err.Error(), nil
+	}
+	ca, err := NewEphemeralCA()
+	if err != nil {
+		return nil, false, "", err
+	}
+	return ca, false, "", nil
 }
 
 func (r *Runtime) RegisterProtocolHandler(handler OutgoingProtocolHandler) {
@@ -418,11 +445,15 @@ func (r *Runtime) markProxyUnhealthy(reason string, attrs ...any) {
 	if changed {
 		r.failOpenTransitions++
 		r.lastUnhealthyReason = reason
+		r.failOpenSince = time.Now()
+		r.activeConnsAtFailOpen = len(r.activeConns)
 	}
+	activeConns := len(r.activeConns)
+	failOpenSince := r.failOpenSince
 	err := r.bridge.ReportProxyHealth(false)
 	r.mu.Unlock()
 	if changed {
-		args := append([]any{"reason", reason}, attrs...)
+		args := append([]any{"reason", reason, "active_conns", activeConns, "fail_open_since", failOpenSince}, attrs...)
 		r.log.Warn("softprobe dataplane unhealthy, failing open", args...)
 	}
 	if err != nil {
@@ -464,6 +495,7 @@ func (r *Runtime) recordPanic(component string) {
 	kept = append(kept, now)
 	r.panicTimes = kept
 	opened := !r.fuseOpen && len(kept) >= defaultPanicFuseThreshold
+	activeConns := len(r.activeConns)
 	var reportErr error
 	if opened {
 		r.fuseOpen = true
@@ -472,6 +504,8 @@ func (r *Runtime) recordPanic(component string) {
 		}
 		r.proxyHealthy = false
 		r.lastUnhealthyReason = "panic fuse opened"
+		r.failOpenSince = now
+		r.activeConnsAtFailOpen = activeConns
 		reportErr = r.bridge.ReportProxyHealth(false)
 	}
 	r.mu.Unlock()
@@ -480,6 +514,8 @@ func (r *Runtime) recordPanic(component string) {
 	}
 	r.log.Error("softprobe dataplane fuse opened: failing open after repeated panics",
 		"scope", component,
+		"active_conns", activeConns,
+		"fail_open_since", now,
 		"threshold", defaultPanicFuseThreshold,
 		"window", defaultPanicFuseWindow)
 	if reportErr != nil {
@@ -537,7 +573,7 @@ func (r *Runtime) Close() error {
 		if r.httpHandler != nil {
 			r.httpHandler.Close()
 		}
-		if r.wroteCAFile && r.caCertPath != "" {
+		if r.wroteCAFile && r.caCertPath != "" && r.caCertPath != r.cfg.TLSIntercept.CACertFile {
 			_ = os.Remove(r.caCertPath)
 		}
 	})

@@ -757,3 +757,11 @@ extensions:
       output_format: yaml
       unknown_protocol_policy: passthrough
       excluded_ports: []
+      http_stream_idle_timeout: 60s
+      tls_intercept:
+        mode: allowlist
+        hosts: []
+        ports: [443]
+        passthrough_hosts: []
+        ca_cert_file: ""
+        ca_key_file: ""

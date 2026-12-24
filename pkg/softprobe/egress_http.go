@@ -7,7 +7,9 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -34,9 +36,15 @@ const (
 	ErrorCodeMockMiss    = "MOCK_MISS"
 	ErrorCodeQueryError  = "QUERY_ERROR"
 
-	writeContextPollBudget = 100 * time.Millisecond
-	writeContextPollStep   = 250 * time.Microsecond
-	defaultUpstreamTimeout = 30 * time.Second
+	writeContextPollBudget     = 100 * time.Millisecond
+	writeContextPollStep       = 250 * time.Microsecond
+	defaultUpstreamTimeout     = 30 * time.Second
+	defaultTLSHandshakeTimeout = 10 * time.Second
+)
+
+var (
+	rstAvoidanceDelay             = 500 * time.Millisecond
+	upstreamResponseHeaderTimeout = defaultUpstreamTimeout
 )
 
 type CountingConn struct {
@@ -89,13 +97,19 @@ type ServerFirstProtocolHandler interface {
 }
 
 type EgressStats struct {
-	LiveForwards     atomic.Uint64
-	MockHits         atomic.Uint64
-	MustMockBlocks   atomic.Uint64
-	SkipMockForwards atomic.Uint64
-	EmptyMissBlocks  atomic.Uint64
-	UpstreamDials    atomic.Uint64
-	Panics           atomic.Uint64
+	LiveForwards         atomic.Uint64
+	MockHits             atomic.Uint64
+	MustMockBlocks       atomic.Uint64
+	SkipMockForwards     atomic.Uint64
+	EmptyMissBlocks      atomic.Uint64
+	UpstreamDials        atomic.Uint64
+	Panics               atomic.Uint64
+	TLSIntercepted       atomic.Uint64
+	TLSPassthrough       atomic.Uint64
+	TLSBypass            atomic.Uint64
+	TLSHandshakeFailures atomic.Uint64
+	TLSUpstreamFailures  atomic.Uint64
+	DBTLSPassthrough     atomic.Uint64
 }
 
 type HTTPHandlerOption func(*HTTPProtocolHandler)
@@ -143,6 +157,9 @@ type HTTPProtocolHandler struct {
 	stats           *EgressStats
 	log             *slog.Logger
 	onPanic         func(string)
+	tlsPolicy       *tlsPolicy
+	tlsBypass       *tlsBypassCache
+	tlsServerConfig *tls.Config
 
 	transportsMu sync.Mutex
 	transports   map[upstreamKey]*http.Transport
@@ -188,7 +205,47 @@ func NewHTTPProtocolHandler(
 	for _, opt := range opts {
 		opt(h)
 	}
+	if policy, err := newTLSPolicy(h.cfg.TLSIntercept); err == nil {
+		h.tlsPolicy = policy
+	} else {
+		h.log.Warn("invalid softprobe tls_intercept policy, TLS interception disabled", "error", err)
+	}
+	h.tlsBypass = newTLSBypassCache()
+	h.initTLSServerConfig()
 	return h
+}
+
+func (h *HTTPProtocolHandler) initTLSServerConfig() {
+	if h.ca == nil {
+		return
+	}
+	base := &tls.Config{
+		MinVersion: tls.VersionTLS12,
+		NextProtos: []string{"http/1.1", "h2"},
+	}
+	var key [32]byte
+	if _, err := rand.Read(key[:]); err == nil {
+		base.SetSessionTicketKeys([][32]byte{key})
+	}
+	h.tlsServerConfig = base
+}
+
+func (h *HTTPProtocolHandler) serverTLSConfigFor(fallbackHost string) *tls.Config {
+	if h.tlsServerConfig == nil || h.ca == nil {
+		if h.ca == nil {
+			return nil
+		}
+		return h.ca.ServerTLSConfig(fallbackHost, nil)
+	}
+	cfg := h.tlsServerConfig.Clone()
+	cfg.GetCertificate = func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+		host := fallbackHost
+		if hello != nil && strings.TrimSpace(hello.ServerName) != "" {
+			host = hello.ServerName
+		}
+		return h.ca.LeafCertificateForHost(host)
+	}
+	return cfg
 }
 
 func (h *HTTPProtocolHandler) Name() string {
@@ -236,28 +293,46 @@ func (h *HTTPProtocolHandler) HandleConnection(ctx context.Context, oc OutgoingC
 }
 
 func (h *HTTPProtocolHandler) handleTLSConnection(ctx context.Context, oc OutgoingConnectionContext) error {
-	var sniMu sync.Mutex
-	var clientSNI string
+	if !oc.OrigDst.IsValid() {
+		return errors.New("missing original destination for TLS connection")
+	}
 
-	fallbackHost := oc.OrigDst.Addr().String()
-	tlsCfg := h.ca.ServerTLSConfig(fallbackHost, func(hello *tls.ClientHelloInfo) {
-		sniMu.Lock()
-		clientSNI = strings.TrimSpace(hello.ServerName)
-		sniMu.Unlock()
-	})
+	if decision := h.tlsDecisionFor(oc.OrigDst, ""); decision == tlsDecisionPassthroughPort ||
+		decision == tlsDecisionPassthroughHost || h.tlsPolicy.interceptsNothing() {
+		return h.passthroughRawTLS(ctx, oc, "", decision)
+	}
+
+	_ = oc.ClientConn.SetReadDeadline(time.Now().Add(defaultTLSPeekTimeout))
+	sni, _ := peekTLSClientHelloSNI(oc.BufReader, maxTLSClientHelloBytes)
+	_ = oc.ClientConn.SetReadDeadline(time.Time{})
+	normalizedSNI := normalizeTLSDNSName(sni)
+
+	decision := h.tlsDecisionFor(oc.OrigDst, normalizedSNI)
+	if decision != tlsDecisionIntercept {
+		return h.passthroughRawTLS(ctx, oc, normalizedSNI, decision)
+	}
+	tlsCfg := h.serverTLSConfigFor(oc.OrigDst.Addr().String())
+	if tlsCfg == nil {
+		return h.passthroughRawTLS(ctx, oc, normalizedSNI, tlsDecisionNotAllowlisted)
+	}
+	h.stats.TLSIntercepted.Add(1)
 
 	tlsConn := tls.Server(&prebufferedConn{Conn: oc.ClientConn, reader: oc.BufReader}, tlsCfg)
 	defer func() { _ = tlsConn.Close() }()
 
 	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		h.stats.TLSHandshakeFailures.Add(1)
+		if h.tlsBypass != nil {
+			h.tlsBypass.mark(oc.OrigDst, normalizedSNI)
+		}
+		h.log.Warn("softprobe tls handshake failed; bypassing future connections",
+			"orig_dst", oc.OrigDst, "sni", normalizedSNI, "error", err)
 		return fmt.Errorf("tls handshake with client: %w", err)
 	}
 
-	sniMu.Lock()
-	negotiatedSNI := clientSNI
-	sniMu.Unlock()
+	negotiatedSNI := strings.TrimSpace(tlsConn.ConnectionState().ServerName)
 	if negotiatedSNI == "" {
-		negotiatedSNI = strings.TrimSpace(tlsConn.ConnectionState().ServerName)
+		negotiatedSNI = normalizedSNI
 	}
 	alpn := tlsConn.ConnectionState().NegotiatedProtocol
 
@@ -278,6 +353,76 @@ func (h *HTTPProtocolHandler) handleTLSConnection(ctx context.Context, oc Outgoi
 	}
 
 	return h.serveHTTP1Loop(ctx, tlsConn, tlsBuf, oc.BufReader, oc, true, negotiatedSNI, 0)
+}
+
+func (h *HTTPProtocolHandler) tlsDecisionFor(origDst netip.AddrPort, sni string) tlsDecision {
+	if h.tlsBypass != nil && h.tlsBypass.bypassed(origDst, sni) {
+		return tlsDecisionBypass
+	}
+	if h.tlsPolicy == nil {
+		return tlsDecisionPassthroughPort
+	}
+	return h.tlsPolicy.evaluate(origDst, sni)
+}
+
+func (h *HTTPProtocolHandler) passthroughRawTLS(
+	ctx context.Context,
+	oc OutgoingConnectionContext,
+	sni string,
+	decision tlsDecision,
+) error {
+	if !oc.OrigDst.IsValid() {
+		return errors.New("missing original destination for TLS passthrough")
+	}
+	h.stats.TLSPassthrough.Add(1)
+	if decision == tlsDecisionBypass {
+		h.stats.TLSBypass.Add(1)
+	}
+	h.log.Debug("softprobe tls passthrough",
+		"orig_dst", oc.OrigDst, "sni", sni, "reason", decision.String())
+
+	h.stats.UpstreamDials.Add(1)
+	upConn, err := h.dialContext(ctx, "tcp", oc.OrigDst.String())
+	if err != nil {
+		return err
+	}
+	defer func() { _ = upConn.Close() }()
+	spliceConnections(oc.ClientConn, oc.BufReader, upConn, h.onPanic)
+	return nil
+}
+
+func (h *HTTPProtocolHandler) noteUpstreamTLSFailure(origDst netip.AddrPort, serverName string, err error) {
+	if err == nil || !isTLSHandshakeFailure(err) {
+		return
+	}
+	h.stats.TLSUpstreamFailures.Add(1)
+	if h.tlsBypass != nil {
+		h.tlsBypass.mark(origDst, serverName)
+	}
+	h.log.Warn("softprobe upstream tls handshake failed; bypassing future connections",
+		"orig_dst", origDst, "server_name", serverName, "error", err)
+}
+
+func isTLSHandshakeFailure(err error) bool {
+	if err == nil {
+		return false
+	}
+	var (
+		certVerify  *tls.CertificateVerificationError
+		alertErr    tls.AlertError
+		recordErr   tls.RecordHeaderError
+		unknownAuth x509.UnknownAuthorityError
+		hostnameErr x509.HostnameError
+		certInvalid x509.CertificateInvalidError
+	)
+	if errors.As(err, &certVerify) || errors.As(err, &alertErr) || errors.As(err, &recordErr) ||
+		errors.As(err, &unknownAuth) || errors.As(err, &hostnameErr) || errors.As(err, &certInvalid) {
+		return true
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "x509:") ||
+		strings.Contains(msg, "tls:") ||
+		strings.Contains(msg, "remote error: tls")
 }
 
 func (h *HTTPProtocolHandler) spliceNonHTTPTLS(
@@ -346,7 +491,7 @@ func (h *HTTPProtocolHandler) serveHTTP1Loop(
 		}
 
 		if !h.hasActiveReplaySessions() {
-			resp, reqCapture, respCapture, fwdErr := h.forwardLiveRequestStreaming(ctx, req, oc.OrigDst, isTLS, sni)
+			stream, fwdErr := h.forwardLiveRequestStreaming(ctx, req, oc.OrigDst, isTLS, sni)
 			if fwdErr != nil {
 				if req.Body != nil {
 					_ = req.Body.Close()
@@ -356,17 +501,28 @@ func (h *HTTPProtocolHandler) serveHTTP1Loop(
 				_ = errResp.Write(rwConn)
 				return fwdErr
 			}
+			resp := stream.resp
+			incompleteRequest := !stream.requestBodyComplete()
+			if incompleteRequest {
+				resp.Close = true
+			}
 			normalizeHTTP1WireResponse(req, resp)
-			writeErr := resp.Write(rwConn)
+			writeErr := writeHTTP1Response(rwConn, resp, stream.activity, h.cfg.HTTPStreamIdleTimeout)
 			if resp.Body != nil {
 				_ = resp.Body.Close()
 			}
-			if req.Body != nil {
+			if !incompleteRequest && req.Body != nil {
 				_ = req.Body.Close()
 			}
 			rawEnd := rawConsumedBytes(oc.ClientConn, rawPrebuf)
 			prevRawOffset = rawEnd
-			h.recordStreamedLiveExchange(ctx, req, oc, rawStart, rawEnd, reqCapture.Bytes(), resp, respCapture.Bytes())
+			h.recordStreamedLiveExchange(ctx, req, oc, rawStart, rawEnd, stream.reqCapture.Bytes(), resp, stream.respCapture.Bytes())
+			if incompleteRequest {
+				if writeErr == nil {
+					closeWriteAndWait(rwConn)
+				}
+				return writeErr
+			}
 			if writeErr != nil || req.Close || resp.Close {
 				return writeErr
 			}
@@ -492,6 +648,17 @@ func (h *HTTPProtocolHandler) serveHTTP2Connection(
 		Handler: handler,
 	})
 	return nil
+}
+
+func closeWriteAndWait(conn net.Conn) {
+	base := conn
+	if counting, ok := base.(*CountingConn); ok {
+		base = counting.Conn
+	}
+	if cw, ok := base.(interface{ CloseWrite() error }); ok {
+		_ = cw.CloseWrite()
+		time.Sleep(rstAvoidanceDelay)
+	}
 }
 
 func normalizeHTTP1WireResponse(req *http.Request, resp *http.Response) {
@@ -983,6 +1150,9 @@ func (h *HTTPProtocolHandler) forwardLiveRequestWithBody(
 	tr := h.transportFor(origDst, isTLS, serverName)
 	resp, err := tr.RoundTrip(outReq)
 	if err != nil {
+		if isTLS {
+			h.noteUpstreamTLSFailure(origDst, serverName, err)
+		}
 		cancel()
 		return nil, nil, err
 	}
@@ -1047,11 +1217,13 @@ func (h *HTTPProtocolHandler) transportFor(origDst netip.AddrPort, useTLS bool, 
 
 	targetAddr := origDst.String()
 	tr := &http.Transport{
-		DisableCompression:  true,
-		ForceAttemptHTTP2:   useTLS,
-		MaxIdleConns:        32,
-		MaxIdleConnsPerHost: 16,
-		IdleConnTimeout:     60 * time.Second,
+		DisableCompression:    true,
+		ForceAttemptHTTP2:     useTLS,
+		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   16,
+		IdleConnTimeout:       60 * time.Second,
+		TLSHandshakeTimeout:   defaultTLSHandshakeTimeout,
+		ResponseHeaderTimeout: upstreamResponseHeaderTimeout,
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			h.stats.UpstreamDials.Add(1)
 			return h.dialContext(ctx, "tcp", targetAddr)

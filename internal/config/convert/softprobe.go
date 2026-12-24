@@ -25,6 +25,11 @@ func defaultSoftprobeExtension() *schema.Softprobe {
 		FlushTimeout:          schema.Duration(softprobe.DefaultFlushTimeout),
 		OutputFormat:          softprobe.DefaultOutputFormat,
 		UnknownProtocolPolicy: softprobe.DefaultUnknownProtocolPolicy,
+		HTTPStreamIdleTimeout: schema.Duration(softprobe.DefaultHTTPStreamIdleTimeout),
+		TLSIntercept: &schema.TLSIntercept{
+			Mode:  softprobe.DefaultTLSInterceptMode,
+			Ports: []int{softprobe.DefaultTLSInterceptPort},
+		},
 	}
 }
 
@@ -52,6 +57,15 @@ func softprobeExtension(cfg softprobe.Config) *schema.Softprobe {
 		OutputFormat:          cfg.OutputFormat,
 		UnknownProtocolPolicy: cfg.UnknownProtocolPolicy,
 		ExcludedPorts:         slices.Clone(cfg.ExcludedPorts),
+		HTTPStreamIdleTimeout: schema.Duration(cfg.HTTPStreamIdleTimeout),
+		TLSIntercept: &schema.TLSIntercept{
+			Mode:             cfg.TLSIntercept.Mode,
+			Hosts:            slices.Clone(cfg.TLSIntercept.Hosts),
+			Ports:            slices.Clone(cfg.TLSIntercept.Ports),
+			PassthroughHosts: slices.Clone(cfg.TLSIntercept.PassthroughHosts),
+			CACertFile:       cfg.TLSIntercept.CACertFile,
+			CAKeyFile:        cfg.TLSIntercept.CAKeyFile,
+		},
 	}
 }
 
@@ -87,6 +101,8 @@ func applyV2Softprobe(cfg *obi.Config, src *schema.Softprobe, complete bool) err
 		OutputFormat:          src.OutputFormat,
 		UnknownProtocolPolicy: src.UnknownProtocolPolicy,
 		ExcludedPorts:         slices.Clone(src.ExcludedPorts),
+		HTTPStreamIdleTimeout: src.HTTPStreamIdleTimeout.TimeDuration(),
+		TLSIntercept:          resolveV2TLSIntercept(src.TLSIntercept),
 	}
 	if !complete {
 		resolved = resolved.WithDefaults()
@@ -97,6 +113,9 @@ func applyV2Softprobe(cfg *obi.Config, src *schema.Softprobe, complete bool) err
 		resolved.IngestionKey = strings.TrimSpace(os.Getenv(softprobe.EnvIngestionKey))
 	} else {
 		resolved.IngestionKey = strings.TrimSpace(resolved.IngestionKey)
+	}
+	if resolved.HTTPStreamIdleTimeout == 0 {
+		resolved.HTTPStreamIdleTimeout = softprobe.DefaultHTTPStreamIdleTimeout
 	}
 	resolved.OutputFormat = softprobe.NormalizeOutputFormat(resolved.OutputFormat)
 	if resolved.OutputFormat == "" {
@@ -117,4 +136,26 @@ func applyV2Softprobe(cfg *obi.Config, src *schema.Softprobe, complete bool) err
 	}
 	cfg.Softprobe = resolved
 	return nil
+}
+
+func resolveV2TLSIntercept(src *schema.TLSIntercept) softprobe.TLSInterceptConfig {
+	resolved := softprobe.DefaultTLSInterceptConfig()
+	if src == nil {
+		return resolved
+	}
+	if mode := strings.ToLower(strings.TrimSpace(src.Mode)); mode != "" {
+		resolved.Mode = mode
+	}
+	if len(src.Hosts) > 0 {
+		resolved.Hosts = slices.Clone(src.Hosts)
+	}
+	if len(src.Ports) > 0 {
+		resolved.Ports = slices.Clone(src.Ports)
+	}
+	if len(src.PassthroughHosts) > 0 {
+		resolved.PassthroughHosts = slices.Clone(src.PassthroughHosts)
+	}
+	resolved.CACertFile = strings.TrimSpace(src.CACertFile)
+	resolved.CAKeyFile = strings.TrimSpace(src.CAKeyFile)
+	return resolved
 }

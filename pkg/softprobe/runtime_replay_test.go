@@ -353,6 +353,7 @@ func TestEgressTLSPooledKeepAliveMixedLiveAndReplayHit(t *testing.T) {
 	cfg.AppID = "travel-ota"
 	cfg.BackendURL = mockBackend.URL
 	cfg.EgressProxyPort = 0
+	cfg.TLSIntercept = TLSInterceptConfig{Mode: TLSInterceptModeAll, Ports: []int{int(upstreamAddrPort.Port())}}
 
 	lnProbe, err := ListenNonMPTCP(context.Background(), "tcp4", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -522,6 +523,7 @@ func TestMustMockAndEmptyMissNeverDialUpstream(t *testing.T) {
 	cfg.AppID = "travel-ota"
 	cfg.BackendURL = mockBackend.URL
 	cfg.EgressProxyPort = egressPort
+	cfg.TLSIntercept = TLSInterceptConfig{Mode: TLSInterceptModeAll, Ports: []int{int(origDst.Port())}}
 
 	rt, err := NewRuntime(
 		cfg,
@@ -696,6 +698,7 @@ func TestEgressSkipMockReportsRealCallResultAndHTTP2Replay(t *testing.T) {
 	cfg.AppID = "travel-ota"
 	cfg.BackendURL = mockBackend.URL
 	cfg.EgressProxyPort = egressPort
+	cfg.TLSIntercept = TLSInterceptConfig{Mode: TLSInterceptModeAll, Ports: []int{int(origDst.Port())}}
 
 	rt, err := NewRuntime(
 		cfg,
@@ -852,6 +855,7 @@ func TestEgressLiveHTTPSGzipCaptureEnrichesTruncatedSpan(t *testing.T) {
 	cfg.RecordRate = 1.0
 	cfg.IngressProxyPort = -1
 	cfg.EgressProxyPort = freeEgressPort
+	cfg.TLSIntercept = TLSInterceptConfig{Mode: TLSInterceptModeAll, Ports: []int{int(origDst.Port())}}
 
 	rt, err := NewRuntime(
 		cfg,
@@ -1087,6 +1091,7 @@ func TestRuntimeReplayEmitsAgentCorrelatedOTLPLogs(t *testing.T) {
 	cfg.VectorLogsURL = vectorSrv.URL + "/v1/logs"
 	cfg.IngressProxyPort = ingressPort
 	cfg.EgressProxyPort = egressPort
+	cfg.TLSIntercept = TLSInterceptConfig{Mode: TLSInterceptModeAll, Ports: []int{int(origDst.Port())}}
 
 	rt, err := NewRuntime(
 		cfg,
@@ -1385,7 +1390,10 @@ func TestHTTPHandleTLSConnectionCorrelatesCoalescedFirstRequest(t *testing.T) {
 	const cookie = uint64(0xabcdef12)
 
 	handler := NewHTTPProtocolHandler(
-		Config{RecordRate: 1.0},
+		Config{
+			RecordRate:   1.0,
+			TLSIntercept: TLSInterceptConfig{Mode: TLSInterceptModeAll, Ports: []int{int(origDst.Port())}},
+		},
 		ca,
 		registry,
 		tracker,
@@ -1478,6 +1486,7 @@ func TestRuntimeInterceptsDelayedTLSClientHello(t *testing.T) {
 	cfg.AppID = "travel-ota"
 	cfg.IngressProxyPort = -1
 	cfg.EgressProxyPort = egressPort
+	cfg.TLSIntercept = TLSInterceptConfig{Mode: TLSInterceptModeAll, Ports: []int{int(origDst.Port())}}
 
 	rt, err := NewRuntime(
 		cfg,

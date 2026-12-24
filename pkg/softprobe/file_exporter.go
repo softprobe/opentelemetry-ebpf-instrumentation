@@ -344,7 +344,11 @@ func isSafeFileRune(r rune) bool {
 	}
 }
 
-func writeFileAtomic(path string, data []byte) error {
+func writeFileAtomic(path string, data []byte, modes ...os.FileMode) error {
+	perm := os.FileMode(0o644)
+	if len(modes) > 0 {
+		perm = modes[0]
+	}
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
@@ -362,7 +366,7 @@ func writeFileAtomic(path string, data []byte) error {
 		cleanup()
 		return err
 	}
-	if err := tmp.Chmod(0o644); err != nil {
+	if err := tmp.Chmod(perm); err != nil {
 		cleanup()
 		return err
 	}

@@ -11,13 +11,13 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/hex"
 	"encoding/pem"
 	"errors"
 	"fmt"
 	"math/big"
 	"net"
 	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -118,6 +118,137 @@ func NewEphemeralCA() (*EphemeralCA, error) {
 	}, nil
 }
 
+func LoadOrCreateCA(certFile, keyFile string) (*EphemeralCA, error) {
+	if strings.TrimSpace(certFile) == "" || strings.TrimSpace(keyFile) == "" {
+		return nil, errors.New("both CA certificate and key files are required")
+	}
+	certExists, err := fileExists(certFile)
+	if err != nil {
+		return nil, err
+	}
+	keyExists, err := fileExists(keyFile)
+	if err != nil {
+		return nil, err
+	}
+	if certExists != keyExists {
+		if certExists {
+			return nil, fmt.Errorf("CA key file %s is missing while certificate %s exists", keyFile, certFile)
+		}
+		return nil, fmt.Errorf("CA certificate file %s is missing while key %s exists", certFile, keyFile)
+	}
+	if certExists {
+		return loadCAFromFiles(certFile, keyFile)
+	}
+
+	ca, err := NewEphemeralCA()
+	if err != nil {
+		return nil, err
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(ca.caKey)
+	if err != nil {
+		return nil, fmt.Errorf("marshaling CA private key: %w", err)
+	}
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
+	if err := writeFileAtomic(keyFile, keyPEM, 0o600); err != nil {
+		return nil, err
+	}
+	if err := writeFileAtomic(certFile, ca.caPEM, 0o644); err != nil {
+		_ = os.Remove(keyFile)
+		return nil, err
+	}
+	return ca, nil
+}
+
+func fileExists(path string) (bool, error) {
+	_, err := os.Stat(path)
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return false, err
+}
+
+func loadCAFromFiles(certFile, keyFile string) (*EphemeralCA, error) {
+	certPEM, err := os.ReadFile(certFile)
+	if err != nil {
+		return nil, fmt.Errorf("reading CA certificate %s: %w", certFile, err)
+	}
+	certBlock, _ := pem.Decode(certPEM)
+	if certBlock == nil || certBlock.Type != "CERTIFICATE" {
+		return nil, fmt.Errorf("CA certificate %s does not contain a PEM certificate", certFile)
+	}
+	caCert, err := x509.ParseCertificate(certBlock.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("parsing CA certificate %s: %w", certFile, err)
+	}
+	if !caCert.IsCA || caCert.KeyUsage&x509.KeyUsageCertSign == 0 {
+		return nil, fmt.Errorf("CA certificate %s is not a certificate authority", certFile)
+	}
+	now := time.Now()
+	if now.Before(caCert.NotBefore) || !now.Before(caCert.NotAfter) {
+		return nil, fmt.Errorf("CA certificate %s is not valid at %s", certFile, now.Format(time.RFC3339))
+	}
+
+	keyPEM, err := os.ReadFile(keyFile)
+	if err != nil {
+		return nil, fmt.Errorf("reading CA private key %s: %w", keyFile, err)
+	}
+	keyBlock, _ := pem.Decode(keyPEM)
+	if keyBlock == nil {
+		return nil, fmt.Errorf("CA key %s does not contain a PEM private key", keyFile)
+	}
+	var caKey *ecdsa.PrivateKey
+	switch keyBlock.Type {
+	case "PRIVATE KEY":
+		parsed, parseErr := x509.ParsePKCS8PrivateKey(keyBlock.Bytes)
+		if parseErr != nil {
+			return nil, fmt.Errorf("parsing CA private key %s: %w", keyFile, parseErr)
+		}
+		ecKey, ok := parsed.(*ecdsa.PrivateKey)
+		if !ok {
+			return nil, fmt.Errorf("CA private key %s must be an ECDSA key", keyFile)
+		}
+		caKey = ecKey
+	case "EC PRIVATE KEY":
+		parsed, parseErr := x509.ParseECPrivateKey(keyBlock.Bytes)
+		if parseErr != nil {
+			return nil, fmt.Errorf("parsing CA private key %s: %w", keyFile, parseErr)
+		}
+		caKey = parsed
+	default:
+		return nil, fmt.Errorf("unsupported CA private key type %q in %s", keyBlock.Type, keyFile)
+	}
+	certPub, ok := caCert.PublicKey.(*ecdsa.PublicKey)
+	if !ok || certPub.X == nil || certPub.Y == nil || !certPub.Equal(&caKey.PublicKey) {
+		return nil, fmt.Errorf("CA private key %s does not match certificate %s", keyFile, certFile)
+	}
+
+	return &EphemeralCA{
+		caKey:  caKey,
+		caCert: caCert,
+		caDER:  caCert.Raw,
+		caPEM:  pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: caCert.Raw}),
+		leaves: expirable.NewLRU[string, *tls.Certificate](defaultLeafCacheSize, nil, defaultLeafCacheTTL),
+	}, nil
+}
+
+func (c *EphemeralCA) Fingerprint() string {
+	if c == nil || len(c.caDER) == 0 {
+		return ""
+	}
+	sum := sha256.Sum256(c.caDER)
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+func (c *EphemeralCA) NotAfter() time.Time {
+	if c == nil || c.caCert == nil {
+		return time.Time{}
+	}
+	return c.caCert.NotAfter
+}
+
 func (c *EphemeralCA) CAPEM() []byte {
 	if c == nil {
 		return nil
@@ -147,38 +278,7 @@ func (c *EphemeralCA) WritePEMFile(path string) error {
 	if path == "" {
 		path = DefaultCACertPath
 	}
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return fmt.Errorf("creating CA directory %s: %w", dir, err)
-	}
-	tmp, err := os.CreateTemp(dir, ".sp-obi-ca-*.pem")
-	if err != nil {
-		return fmt.Errorf("creating temporary CA file: %w", err)
-	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
-
-	if _, err := tmp.Write(c.caPEM); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("writing temporary CA file: %w", err)
-	}
-	if err := tmp.Chmod(0o644); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("chmod temporary CA file: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("closing temporary CA file: %w", err)
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		return fmt.Errorf("renaming temporary CA file to %s: %w", path, err)
-	}
-	cleanup = false
-	return nil
+	return writeFileAtomic(path, c.caPEM, 0o644)
 }
 
 func (c *EphemeralCA) LeafCertificateForHost(host string) (*tls.Certificate, error) {

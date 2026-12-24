@@ -164,6 +164,8 @@ func (h *MySQLProtocolHandler) CanHandle(_ []byte, origPort uint16) bool {
 	return origPort == 3306
 }
 
+var errMySQLTLSHandled = errors.New("mysql tls handled")
+
 func (h *MySQLProtocolHandler) HandleConnection(ctx context.Context, oc OutgoingConnectionContext) error {
 	state := &mysqlConnState{
 		dbName:              "default",
@@ -177,6 +179,9 @@ func (h *MySQLProtocolHandler) HandleConnection(ctx context.Context, oc Outgoing
 	}()
 
 	if err := h.handleHandshake(ctx, oc, state); err != nil {
+		if errors.Is(err, errMySQLTLSHandled) {
+			return nil
+		}
 		return err
 	}
 	return h.serveCommandLoop(ctx, oc, state)
@@ -200,19 +205,29 @@ func (h *MySQLProtocolHandler) handleHandshake(ctx context.Context, oc OutgoingC
 		return h.completeSyntheticHandshake(oc, state)
 	}
 
-	// Clear SSL, compression, query-attribute, and deprecate-EOF bits so the local socket
-	// stays in deterministic plaintext MySQL 4.1 framing.
+	// Clear compression, query-attribute, and deprecate-EOF bits so the local socket
+	// stays in deterministic MySQL 4.1 framing. Keep CLIENT_SSL advertised so TLS
+	// clients negotiate TLS with the real server instead of being downgraded.
 	cleanGreeting := stripMySQLGreetingCapabilities(greetingPayload)
 	if _, err := oc.ClientConn.Write(encodeMySQLWirePacket(seq, cleanGreeting)); err != nil {
 		return err
 	}
 
-	clientResp, clientSeq, _, err := readMySQLWirePacket(oc.BufReader)
+	clientResp, clientSeq, clientRaw, err := readMySQLWirePacket(oc.BufReader)
 	if err != nil {
 		if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
 			return err
 		}
 		return err
+	}
+	if mysqlHandshakeRequestsSSL(clientResp) {
+		if _, err := upConn.Write(clientRaw); err != nil {
+			return err
+		}
+		h.stats.DBTLSPassthrough.Add(1)
+		h.log.Debug("softprobe mysql tls handshake passed through", "orig_dst", oc.OrigDst)
+		spliceConnections(oc.ClientConn, oc.BufReader, upConn, nil)
+		return errMySQLTLSHandled
 	}
 	cleanClientResp := stripMySQLClientHandshakeCapabilities(clientResp)
 	h.applyClientHandshakeMetadata(state, cleanClientResp)
@@ -329,6 +344,14 @@ func (h *MySQLProtocolHandler) applyClientHandshakeMetadata(state *mysqlConnStat
 	}
 }
 
+func mysqlHandshakeRequestsSSL(payload []byte) bool {
+	if len(payload) < 4 {
+		return false
+	}
+	flags := binary.LittleEndian.Uint32(payload[0:4])
+	return flags&mysqlCapSSL != 0
+}
+
 func stripMySQLGreetingCapabilities(greeting []byte) []byte {
 	out := slices.Clone(greeting)
 	if len(out) < 15 || out[0] != 0x0a {
@@ -345,7 +368,7 @@ func stripMySQLGreetingCapabilities(greeting []byte) []byte {
 	capLow := binary.LittleEndian.Uint16(out[pos : pos+2])
 	capHigh := binary.LittleEndian.Uint16(out[pos+5 : pos+7])
 	capFull := (uint32(capHigh)<<16 | uint32(capLow)) &^
-		(mysqlCapSSL | mysqlCapCompress | mysqlCapDeprecateEOF | mysqlCapZstdCompression | mysqlCapQueryAttributes)
+		(mysqlCapCompress | mysqlCapDeprecateEOF | mysqlCapZstdCompression | mysqlCapQueryAttributes)
 	binary.LittleEndian.PutUint16(out[pos:pos+2], uint16(capFull&0xffff))
 	binary.LittleEndian.PutUint16(out[pos+5:pos+7], uint16(capFull>>16))
 	return out

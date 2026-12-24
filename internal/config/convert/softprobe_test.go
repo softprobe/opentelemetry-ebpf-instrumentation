@@ -35,6 +35,8 @@ func TestSoftprobeV2DefaultsAndRoundTrip(t *testing.T) {
 	require.Equal(t, softprobe.DefaultOutputFormat, cfg.Softprobe.OutputFormat)
 	require.Equal(t, softprobe.DefaultUnknownProtocolPolicy, cfg.Softprobe.UnknownProtocolPolicy)
 	require.Nil(t, cfg.Softprobe.ExcludedPorts)
+	require.Equal(t, softprobe.DefaultHTTPStreamIdleTimeout, cfg.Softprobe.HTTPStreamIdleTimeout)
+	require.Equal(t, softprobe.DefaultTLSInterceptConfig(), cfg.Softprobe.TLSIntercept)
 
 	cfg.Softprobe.VectorLogsURL = "http://vector:8686/logs"
 	cfg.Softprobe.IngestionKey = "spk_test_roundtrip_123"
@@ -50,12 +52,26 @@ func TestSoftprobeV2DefaultsAndRoundTrip(t *testing.T) {
 	cfg.Softprobe.OutputFormat = softprobe.OutputFormatJSON
 	cfg.Softprobe.UnknownProtocolPolicy = softprobe.UnknownProtocolLog
 	cfg.Softprobe.ExcludedPorts = []int{33060, 6379}
+	cfg.Softprobe.HTTPStreamIdleTimeout = 45 * time.Second
+	cfg.Softprobe.TLSIntercept = softprobe.TLSInterceptConfig{
+		Mode:             softprobe.TLSInterceptModeAll,
+		Hosts:            []string{"api.example.com", "*.svc.example.com"},
+		Ports:            []int{443, 8443},
+		PassthroughHosts: []string{"pay.example.com"},
+		CACertFile:       "/etc/softprobe/ca.pem",
+		CAKeyFile:        "/etc/softprobe/ca-key.pem",
+	}
 
 	_, exported := RuntimeToV2(cfg)
 	require.NotNil(t, exported.Softprobe)
 	require.Equal(t, schema.Duration(5*time.Second), exported.Softprobe.RecordTimer)
 	require.Equal(t, schema.Duration(15*time.Second), exported.Softprobe.FlushTimeout)
 	require.Equal(t, []int{33060, 6379}, exported.Softprobe.ExcludedPorts)
+	require.Equal(t, schema.Duration(45*time.Second), exported.Softprobe.HTTPStreamIdleTimeout)
+	require.NotNil(t, exported.Softprobe.TLSIntercept)
+	require.Equal(t, softprobe.TLSInterceptModeAll, exported.Softprobe.TLSIntercept.Mode)
+	require.Equal(t, []int{443, 8443}, exported.Softprobe.TLSIntercept.Ports)
+	require.Equal(t, []string{"pay.example.com"}, exported.Softprobe.TLSIntercept.PassthroughHosts)
 	roundTrip, err := V2ToRuntime(exported)
 	require.NoError(t, err)
 	require.Equal(t, cfg.Softprobe, roundTrip.Softprobe)
@@ -87,6 +103,11 @@ func TestSoftprobeV2Validation(t *testing.T) {
 		"unknown_protocol_policy: drop",
 		"excluded_ports: [0]",
 		"excluded_ports: [65536]",
+		"http_stream_idle_timeout: -1s",
+		"tls_intercept: {mode: drop}",
+		"tls_intercept: {ports: [0]}",
+		"tls_intercept: {hosts: [\"*.bad*host\"]}",
+		"tls_intercept: {ca_cert_file: /tmp/ca.pem}",
 	} {
 		t.Run(field, func(t *testing.T) {
 			body := "      enabled: true\n      " + field + "\n"

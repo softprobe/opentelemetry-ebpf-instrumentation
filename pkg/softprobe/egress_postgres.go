@@ -185,6 +185,8 @@ func isPostgresStartupPreamble(preamble []byte) bool {
 	return false
 }
 
+var errPostgresPassthroughHandled = errors.New("postgres passthrough handled")
+
 func (h *PostgresProtocolHandler) HandleConnection(ctx context.Context, oc OutgoingConnectionContext) error {
 	state := &pgConnState{
 		dbName:        "postgres",
@@ -198,6 +200,9 @@ func (h *PostgresProtocolHandler) HandleConnection(ctx context.Context, oc Outgo
 	}()
 
 	if err := h.handleStartup(ctx, oc, state); err != nil {
+		if errors.Is(err, errPostgresPassthroughHandled) {
+			return nil
+		}
 		return err
 	}
 	return h.serveCommandLoop(ctx, oc, state)
@@ -217,14 +222,11 @@ func (h *PostgresProtocolHandler) handleStartup(ctx context.Context, oc Outgoing
 		if msgLen != 8 || (code != pgSSLRequestCode && code != pgGSSENCRequestCode) {
 			break
 		}
-		var discard [8]byte
-		if _, err := io.ReadFull(oc.BufReader, discard[:]); err != nil {
-			return err
-		}
-		// Reply 'N' so PostgreSQL clients keep the redirected local socket in plaintext v3 framing.
-		if _, err := oc.ClientConn.Write([]byte{'N'}); err != nil {
-			return err
-		}
+		// Preserve the client's TLS/GSSENC negotiation end to end instead of
+		// downgrading it to plaintext.
+		h.stats.DBTLSPassthrough.Add(1)
+		h.log.Debug("softprobe postgres TLS/GSSENC request passed through", "orig_dst", oc.OrigDst)
+		return h.passthroughAndStop(ctx, oc)
 	}
 
 	peek, err := oc.BufReader.Peek(8)
@@ -237,7 +239,7 @@ func (h *PostgresProtocolHandler) handleStartup(ctx context.Context, oc Outgoing
 		}
 	}
 	if !isPostgresStartupPreamble(peek) {
-		return h.passthroughUnhandled(ctx, oc)
+		return h.passthroughAndStop(ctx, oc)
 	}
 
 	rawStart := rawConsumedBytes(oc.ClientConn, oc.BufReader)
@@ -304,6 +306,13 @@ func (h *PostgresProtocolHandler) handleStartup(ctx context.Context, oc Outgoing
 			}
 		}
 	}
+}
+
+func (h *PostgresProtocolHandler) passthroughAndStop(ctx context.Context, oc OutgoingConnectionContext) error {
+	if err := h.passthroughUnhandled(ctx, oc); err != nil {
+		return err
+	}
+	return errPostgresPassthroughHandled
 }
 
 func (h *PostgresProtocolHandler) passthroughUnhandled(ctx context.Context, oc OutgoingConnectionContext) error {

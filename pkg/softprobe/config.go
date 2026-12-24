@@ -30,7 +30,26 @@ const (
 	UnknownProtocolLog           = "log"
 	MaxExcludedPorts             = 1024
 	EnvIngestionKey              = "SP_INGESTION_KEY"
+	DefaultHTTPStreamIdleTimeout = 60 * time.Second
+	DefaultTLSInterceptMode      = "allowlist"
+	DefaultTLSInterceptPort      = 443
 )
+
+type TLSInterceptConfig struct {
+	Mode             string
+	Hosts            []string
+	Ports            []int
+	PassthroughHosts []string
+	CACertFile       string
+	CAKeyFile        string
+}
+
+func DefaultTLSInterceptConfig() TLSInterceptConfig {
+	return TLSInterceptConfig{
+		Mode:  DefaultTLSInterceptMode,
+		Ports: []int{DefaultTLSInterceptPort},
+	}
+}
 
 type Config struct {
 	Enabled               bool
@@ -50,6 +69,8 @@ type Config struct {
 	OutputFormat          string
 	UnknownProtocolPolicy string
 	ExcludedPorts         []int
+	HTTPStreamIdleTimeout time.Duration
+	TLSIntercept          TLSInterceptConfig
 }
 
 func DefaultConfig() Config {
@@ -60,6 +81,8 @@ func DefaultConfig() Config {
 		FlushTimeout:          DefaultFlushTimeout,
 		OutputFormat:          DefaultOutputFormat,
 		UnknownProtocolPolicy: DefaultUnknownProtocolPolicy,
+		HTTPStreamIdleTimeout: DefaultHTTPStreamIdleTimeout,
+		TLSIntercept:          DefaultTLSInterceptConfig(),
 	}
 }
 
@@ -83,11 +106,40 @@ func (c Config) WithDefaults() Config {
 	} else {
 		c.ExcludedPorts = slices.Clone(c.ExcludedPorts)
 	}
+	if c.HTTPStreamIdleTimeout == 0 {
+		c.HTTPStreamIdleTimeout = DefaultHTTPStreamIdleTimeout
+	}
+	c.TLSIntercept = c.TLSIntercept.withDefaults()
 	if strings.TrimSpace(c.IngestionKey) == "" {
 		c.IngestionKey = strings.TrimSpace(os.Getenv(EnvIngestionKey))
 	} else {
 		c.IngestionKey = strings.TrimSpace(c.IngestionKey)
 	}
+	return c
+}
+
+func (c TLSInterceptConfig) withDefaults() TLSInterceptConfig {
+	c.Mode = strings.ToLower(strings.TrimSpace(c.Mode))
+	if c.Mode == "" {
+		c.Mode = DefaultTLSInterceptMode
+	}
+	if len(c.Hosts) == 0 {
+		c.Hosts = nil
+	} else {
+		c.Hosts = slices.Clone(c.Hosts)
+	}
+	if len(c.PassthroughHosts) == 0 {
+		c.PassthroughHosts = nil
+	} else {
+		c.PassthroughHosts = slices.Clone(c.PassthroughHosts)
+	}
+	if len(c.Ports) == 0 {
+		c.Ports = []int{DefaultTLSInterceptPort}
+	} else {
+		c.Ports = slices.Clone(c.Ports)
+	}
+	c.CACertFile = strings.TrimSpace(c.CACertFile)
+	c.CAKeyFile = strings.TrimSpace(c.CAKeyFile)
 	return c
 }
 
@@ -159,6 +211,39 @@ func (c Config) Validate() error {
 	}
 	if err := validateExcludedPorts(c.ExcludedPorts); err != nil {
 		return err
+	}
+	if c.HTTPStreamIdleTimeout < 0 {
+		return fmt.Errorf("softprobe http_stream_idle_timeout must not be negative, got %s", c.HTTPStreamIdleTimeout)
+	}
+	if err := validateTLSIntercept(c.TLSIntercept.withDefaults()); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateTLSIntercept(cfg TLSInterceptConfig) error {
+	switch cfg.Mode {
+	case TLSInterceptModeAllowlist, TLSInterceptModeAll:
+	default:
+		return fmt.Errorf("softprobe tls_intercept.mode must be %q or %q, got %q", "allowlist", "all", cfg.Mode)
+	}
+	for _, host := range cfg.Hosts {
+		if _, err := parseHostPattern(host); err != nil {
+			return fmt.Errorf("softprobe tls_intercept.hosts: %w", err)
+		}
+	}
+	for _, host := range cfg.PassthroughHosts {
+		if _, err := parseHostPattern(host); err != nil {
+			return fmt.Errorf("softprobe tls_intercept.passthrough_hosts: %w", err)
+		}
+	}
+	for _, port := range cfg.Ports {
+		if port < 1 || port > 65535 {
+			return fmt.Errorf("softprobe tls_intercept.ports entries must be between 1 and 65535, got %d", port)
+		}
+	}
+	if (cfg.CACertFile == "") != (cfg.CAKeyFile == "") {
+		return errors.New("softprobe tls_intercept.ca_cert_file and ca_key_file must be set together")
 	}
 	return nil
 }

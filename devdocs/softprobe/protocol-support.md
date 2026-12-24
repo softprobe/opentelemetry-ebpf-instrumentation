@@ -9,10 +9,10 @@ protocol is passed through to the original destination without modification.
 |---|---|---|
 | HTTP/1.1 (plaintext) | Semantic | Request/response headers and body; captures truncated at `max_body_bytes` |
 | HTTP/2 (plaintext) | Partial | HTTP/2 requests are handled by the HTTP handler; streaming/concurrency semantics are not fully modeled |
-| HTTPS (TLS MITM) | Semantic | Requires clients to trust the OBI ephemeral CA; see deployment notes |
-| MySQL | Semantic (plaintext) | Prepared statements supported; TLS-only clients are not supported in the current proxy path |
-| PostgreSQL | Semantic (plaintext) | Simple and extended query protocols supported; `SSLRequest` is currently answered with `N` (plaintext) |
-| Redis | Semantic (plaintext) | RESP2/RESP3, inline commands, pooled connections; TLS is currently blind-passthrough only |
+| HTTPS (TLS MITM) | Semantic (opt-in) | Disabled by default. Configure `tls_intercept` hosts/ports; clients must trust the configured CA (ephemeral or persisted). Non-matching TLS connections are passed through end to end |
+| MySQL | Semantic (plaintext) | Prepared statements supported. The server greeting keeps `CLIENT_SSL`; clients requesting TLS are passed through raw after the SSLRequest and are not recorded |
+| PostgreSQL | Semantic (plaintext) | Simple and extended query protocols supported. `SSLRequest` / `GSSENCRequest` are passed through raw to the real server instead of being downgraded to plaintext; TLS connections are not recorded |
+| Redis | Semantic (plaintext) | RESP2/RESP3, inline commands, pooled connections; TLS on port 6379 is passed through raw and not recorded |
 | gRPC | Best effort (HTTP/2) | Captured as HTTP/2 frames; not a semantic gRPC adapter, and streaming replay has limitations |
 | Kafka, MongoDB, NATS, AMQP, others | Passthrough | Not recorded/replayed; traffic is forwarded unchanged |
 
@@ -37,6 +37,9 @@ Handlers declare support via `CanHandle(preamble, origPort)`. When a handler
 rejects a preamble, the connection falls through to the next handler and then to
 raw passthrough. In particular:
 
+- TLS ClientHello on a port not listed in `softprobe.tls_intercept.ports`
+  (default `[443]`) is passed through raw without terminating TLS, so database
+  and Redis TLS stays end to end;
 - Redis only claims port 6379 traffic when the preamble matches a RESP array or
   a recognized inline Redis command (an empty preamble on port 6379 is still
   treated as a pending Redis connection);

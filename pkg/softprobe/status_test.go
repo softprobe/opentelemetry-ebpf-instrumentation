@@ -52,6 +52,11 @@ func TestRuntimeStatusSnapshot(t *testing.T) {
 	assert.False(t, status.ProxyHealthy)
 	assert.Equal(t, uint64(1), status.FailOpenTransitions)
 	assert.Equal(t, "test-unhealthy", status.LastUnhealthyReason)
+	assert.False(t, status.FailOpenSince.IsZero())
+	assert.Equal(t, 0, status.ActiveConnsAtFailOpen)
+	require.NotNil(t, status.TLS)
+	assert.True(t, status.TLS.CAReady)
+	assert.False(t, status.TLS.CAPersistent)
 }
 
 func TestRuntimeRecordsUnknownProtocolsRedacted(t *testing.T) {
