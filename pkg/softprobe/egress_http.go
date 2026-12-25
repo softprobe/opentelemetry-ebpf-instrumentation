@@ -843,7 +843,7 @@ func (h *HTTPProtocolHandler) resolveOutboundTrace(
 		if rawTS := strings.TrimSpace(headers.Get(HeaderTracestate)); rawTS != "" {
 			if ts, ok := ParseTracestate(rawTS); ok && ts.RecordedTraceID != "" {
 				if parsed, err := ParseTraceIDHex(ts.RecordedTraceID); err == nil {
-					if h.replayRegistry == nil || h.replayRegistry.Len() == 0 {
+					if h.replayRegistry == nil || !h.replayRegistry.HasEntries() {
 						return parsed, [8]byte{}, true
 					}
 					if _, ok := h.replayRegistry.Lookup(parsed); ok {
@@ -856,7 +856,7 @@ func (h *HTTPProtocolHandler) resolveOutboundTrace(
 		}
 		if rawTP := strings.TrimSpace(headers.Get(HeaderTraceparent)); rawTP != "" {
 			if tc, err := ParseTraceparent(rawTP); err == nil {
-				if h.replayRegistry == nil || h.replayRegistry.Len() == 0 {
+				if h.replayRegistry == nil || !h.replayRegistry.HasEntries() {
 					return tc.TraceID, tc.SpanID, true
 				}
 				if _, ok := h.replayRegistry.Lookup(tc.TraceID); ok {
@@ -879,7 +879,7 @@ func (h *HTTPProtocolHandler) resolveOutboundTrace(
 		return wctx.TraceID, wctx.ServerSpanID, true
 	}
 
-	if h.replayRegistry != nil && h.replayRegistry.Len() > 0 {
+	if h.replayRegistry != nil && h.replayRegistry.HasEntries() {
 		deadline := time.Now().Add(writeContextPollBudget)
 		for time.Now().Before(deadline) {
 			if ctx.Err() != nil {

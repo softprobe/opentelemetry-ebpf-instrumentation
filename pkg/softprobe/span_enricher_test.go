@@ -58,7 +58,7 @@ func TestSpanEnricherServletAndChildSegmentInvariant(t *testing.T) {
 	assert.False(t, childRes.IsEntryPoint)
 	assert.Equal(t, "1122334455667788", childRes.Mocker.SegmentID)
 	assert.Equal(t, "1122334455667788", childRes.Mocker.ParentSpanID)
-	assert.Equal(t, "1122334455667788", childRes.Attributes[OTLPAttrSegmentID])
+	assert.Equal(t, "1122334455667788", childRes.OTLPAttributes.SegmentID)
 	assert.Equal(t, "/ndc/v21.3/airshopping", childRes.Mocker.OperationName)
 
 	decodedWrapper, err := DecodeHTTPClientResponse(childRes.Mocker)
@@ -94,9 +94,9 @@ func TestSpanEnricherServletAndChildSegmentInvariant(t *testing.T) {
 	assert.Equal(t, "1122334455667788", servletRes.Mocker.SpanID)
 	assert.Equal(t, "1122334455667788", servletRes.Mocker.SegmentID)
 	assert.Empty(t, servletRes.Mocker.ParentSpanID)
-	assert.Empty(t, servletRes.Attributes[OTLPAttrParentSpanID])
-	assert.Equal(t, "1122334455667788", servletRes.Attributes[OTLPAttrSegmentID])
-	assert.Equal(t, "Servlet", servletRes.Attributes[OTLPAttrCategoryType])
+	assert.Empty(t, servletRes.OTLPAttributes.ParentSpanID)
+	assert.Equal(t, "1122334455667788", servletRes.OTLPAttributes.SegmentID)
+	assert.Equal(t, "Servlet", servletRes.OTLPAttributes.CategoryType)
 }
 
 func TestSpanEnricherDatabaseAndRedisWireMockers(t *testing.T) {
@@ -205,7 +205,7 @@ func TestSpanEnricherErrorSuppressionReplayGuardAndSampling(t *testing.T) {
 	}
 	res404 := enricher.EnrichSpan(errServlet, traceErr, spanErr, 1000, 2000)
 	assert.Nil(t, res404.Mocker)
-	assert.Empty(t, res404.Attributes)
+	assert.Nil(t, res404.OTLPAttributes)
 	assert.True(t, res404.IsEntryPoint)
 
 	traceReplay := [16]byte{0xbb, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
@@ -236,12 +236,12 @@ func TestSpanEnricherErrorSuppressionReplayGuardAndSampling(t *testing.T) {
 	childRes := enricher.EnrichSpan(childReplay, traceReplay, [8]byte{9, 9, 9, 9, 9, 9, 9, 9}, 1000, 1500)
 	assert.True(t, childRes.SuppressedReplay)
 	assert.Nil(t, childRes.Mocker)
-	assert.Empty(t, childRes.Attributes)
+	assert.Nil(t, childRes.OTLPAttributes)
 
 	servletRes := enricher.EnrichSpan(servletReplaySpan, traceReplay, spanErr, 1000, 2000)
 	assert.True(t, servletRes.SuppressedReplay)
 	assert.Nil(t, servletRes.Mocker)
-	assert.Empty(t, servletRes.Attributes)
+	assert.Nil(t, servletRes.OTLPAttributes)
 
 	zeroEnricher := NewSpanEnricher(Config{
 		Enabled:    true,

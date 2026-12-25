@@ -26,10 +26,20 @@ import (
 )
 
 const (
-	defaultSegmentCacheSize = 8192
-	defaultSegmentCacheTTL  = 5 * time.Minute
-	defaultRecordVersion    = "obi-1.0"
+	defaultSegmentCacheSize  = 8192
+	defaultSegmentCacheTTL   = 5 * time.Minute
+	defaultSegmentShardCount = 16
+	defaultRecordVersion     = "obi-1.0"
 )
+
+type segmentShard struct {
+	mu    sync.Mutex
+	cache *expirable.LRU[[16]byte, segmentEntry]
+}
+
+func segmentShardIndex(traceID [16]byte) int {
+	return int(traceID[0]^traceID[1]^traceID[2]^traceID[3]) & (defaultSegmentShardCount - 1)
+}
 
 type segmentEntry struct {
 	spanID        string
@@ -38,7 +48,7 @@ type segmentEntry struct {
 
 type EnrichResult struct {
 	Mocker           *SpMocker
-	Attributes       map[string]any
+	OTLPAttributes   *OTLPSpanAttributes
 	IsEntryPoint     bool
 	SuppressedReplay bool
 }
@@ -49,8 +59,7 @@ type SpanEnricher struct {
 	exchangeCache  *HTTPExchangeCache
 	logExporter    *LogExporter
 	fileExporter   *FileExporter
-	mu             sync.Mutex
-	segments       *expirable.LRU[[16]byte, segmentEntry]
+	segments       []segmentShard
 }
 
 func NewSpanEnricher(cfg Config, replayRegistry *ReplayRegistry) *SpanEnricher {
@@ -59,13 +68,18 @@ func NewSpanEnricher(cfg Config, replayRegistry *ReplayRegistry) *SpanEnricher {
 	if normalized.Enabled && strings.TrimSpace(normalized.OutputDir) != "" {
 		fileExporter = NewFileExporter(normalized.OutputDir, normalized.OutputFormat)
 	}
+	perShard := max(defaultSegmentCacheSize/defaultSegmentShardCount, 1)
+	segments := make([]segmentShard, defaultSegmentShardCount)
+	for i := range segments {
+		segments[i].cache = expirable.NewLRU[[16]byte, segmentEntry](perShard, nil, defaultSegmentCacheTTL)
+	}
 	return &SpanEnricher{
 		cfg:            normalized,
 		replayRegistry: replayRegistry,
 		exchangeCache:  SharedDataplaneBridge().ExchangeCache(),
 		logExporter:    NewLogExporter(normalized, replayRegistry),
 		fileExporter:   fileExporter,
-		segments:       expirable.NewLRU[[16]byte, segmentEntry](defaultSegmentCacheSize, nil, defaultSegmentCacheTTL),
+		segments:       segments,
 	}
 }
 
@@ -118,11 +132,18 @@ func isServerHTTPSpan(span *request.Span) bool {
 }
 
 func (e *SpanEnricher) ObserveServerSpan(span *request.Span, traceID [16]byte, spanID [8]byte) {
+	e.ObserveServerSpanPrepared(span, traceID, spanID)
+}
+
+// ObserveServerSpanPrepared observes a server span ahead of batch enrichment and
+// reports whether it carries inbound replay metadata. Use EnrichSpanPrepared
+// afterwards to avoid repeating header parsing and segment observation.
+func (e *SpanEnricher) ObserveServerSpanPrepared(span *request.Span, traceID [16]byte, spanID [8]byte) bool {
 	if e == nil || !e.cfg.Enabled || !isServerHTTPSpan(span) {
-		return
+		return false
 	}
 	if traceID == ([16]byte{}) || spanID == ([8]byte{}) {
-		return
+		return false
 	}
 	if span.Softprobe != nil && len(span.Softprobe.RequestHeaders) > 0 {
 		canonicalReqHeaders := canonicalizeHeaderMultiMap(span.Softprobe.RequestHeaders)
@@ -142,13 +163,24 @@ func (e *SpanEnricher) ObserveServerSpan(span *request.Span, traceID [16]byte, s
 				}
 				e.replayRegistry.RegisterInbound(inboundMeta)
 			}
-			return
+			return true
 		}
 	}
 	e.recordRootSegment(traceID, FormatSpanIDHex(spanID))
+	return false
 }
 
 func (e *SpanEnricher) EnrichSpan(span *request.Span, traceID [16]byte, spanID [8]byte, startUnixNano, endUnixNano int64) EnrichResult {
+	return e.enrichSpan(span, traceID, spanID, startUnixNano, endUnixNano, false, false)
+}
+
+// EnrichSpanPrepared enriches a span whose server-side observation was already
+// performed by ObserveServerSpanPrepared for the current batch.
+func (e *SpanEnricher) EnrichSpanPrepared(span *request.Span, traceID [16]byte, spanID [8]byte, startUnixNano, endUnixNano int64, inboundReplay bool) EnrichResult {
+	return e.enrichSpan(span, traceID, spanID, startUnixNano, endUnixNano, true, inboundReplay)
+}
+
+func (e *SpanEnricher) enrichSpan(span *request.Span, traceID [16]byte, spanID [8]byte, startUnixNano, endUnixNano int64, observed, inboundReplay bool) EnrichResult {
 	if e == nil || !e.cfg.Enabled || span == nil {
 		return EnrichResult{}
 	}
@@ -161,12 +193,17 @@ func (e *SpanEnricher) EnrichSpan(span *request.Span, traceID [16]byte, spanID [
 		if isInternalInspectorSpan(span) {
 			return EnrichResult{}
 		}
-		e.ObserveServerSpan(span, traceID, spanID)
-		if span.Softprobe != nil && len(span.Softprobe.RequestHeaders) > 0 {
-			canonicalReqHeaders := canonicalizeHeaderMultiMap(span.Softprobe.RequestHeaders)
-			if _, isReplay := ExtractInboundReplay(canonicalReqHeaders); isReplay {
-				return EnrichResult{IsEntryPoint: true, SuppressedReplay: true}
+		if !observed {
+			if span.Softprobe != nil && len(span.Softprobe.RequestHeaders) > 0 {
+				canonicalReqHeaders := canonicalizeHeaderMultiMap(span.Softprobe.RequestHeaders)
+				if _, isReplay := ExtractInboundReplay(canonicalReqHeaders); isReplay {
+					e.ObserveServerSpanPrepared(span, traceID, spanID)
+					return EnrichResult{IsEntryPoint: true, SuppressedReplay: true}
+				}
 			}
+			e.ObserveServerSpan(span, traceID, spanID)
+		} else if inboundReplay {
+			return EnrichResult{IsEntryPoint: true, SuppressedReplay: true}
 		}
 	}
 
@@ -249,7 +286,7 @@ func (e *SpanEnricher) EnrichSpan(span *request.Span, traceID [16]byte, spanID [
 		return EnrichResult{IsEntryPoint: isServerHTTP}
 	}
 
-	attrs, err := BuildOTLPSpanAttributes(mocker)
+	attrs, err := BuildOTLPSpanAttributeData(mocker)
 	if err != nil {
 		return EnrichResult{IsEntryPoint: isServerHTTP}
 	}
@@ -266,9 +303,9 @@ func (e *SpanEnricher) EnrichSpan(span *request.Span, traceID [16]byte, spanID [
 		})
 	}
 	return EnrichResult{
-		Mocker:       mocker,
-		Attributes:   attrs,
-		IsEntryPoint: isServerHTTP,
+		Mocker:         mocker,
+		OTLPAttributes: attrs,
+		IsEntryPoint:   isServerHTTP,
 	}
 }
 
@@ -302,31 +339,33 @@ func ShouldCaptureExchange(recordRate float64, traceID [16]byte) bool {
 }
 
 func (e *SpanEnricher) recordRootSegment(traceID [16]byte, spanIDHex string) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.segments.Add(traceID, segmentEntry{
+	shard := &e.segments[segmentShardIndex(traceID)]
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+	shard.cache.Add(traceID, segmentEntry{
 		spanID:        spanIDHex,
 		authoritative: true,
 	})
 }
 
 func (e *SpanEnricher) resolveChildSegment(traceID [16]byte, parentSpanIDHex, selfSpanIDHex string) string {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	shard := &e.segments[segmentShardIndex(traceID)]
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
 
-	if existing, ok := e.segments.Get(traceID); ok && existing.authoritative && existing.spanID != "" {
+	if existing, ok := shard.cache.Get(traceID); ok && existing.authoritative && existing.spanID != "" {
 		return existing.spanID
 	}
 	if parentSpanIDHex != "" {
-		if existing, ok := e.segments.Get(traceID); !ok || existing.spanID == "" {
-			e.segments.Add(traceID, segmentEntry{
+		if existing, ok := shard.cache.Get(traceID); !ok || existing.spanID == "" {
+			shard.cache.Add(traceID, segmentEntry{
 				spanID:        parentSpanIDHex,
 				authoritative: false,
 			})
 		}
 		return parentSpanIDHex
 	}
-	if existing, ok := e.segments.Get(traceID); ok && existing.spanID != "" {
+	if existing, ok := shard.cache.Get(traceID); ok && existing.spanID != "" {
 		return existing.spanID
 	}
 	return selfSpanIDHex

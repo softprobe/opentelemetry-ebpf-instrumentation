@@ -28,6 +28,8 @@ char __license[] SEC("license") = "Dual MIT/GPL";
 volatile const u32 sp_obi_host_pid = 0;
 volatile const u32 sp_obi_ns_pid = 0;
 volatile const u32 sp_obi_ns_id = 0;
+/* Non-zero when OBI runs in the host PID namespace: namespace key lookups are unnecessary. */
+volatile const u32 sp_obi_host_pid_ns = 0;
 volatile const u16 sp_ingress_proxy_port = 0;
 volatile const u16 sp_egress_proxy_port = 0;
 
@@ -121,6 +123,9 @@ static __always_inline bool sp_is_obi_self_task(const struct task_struct *task) 
     if (sp_obi_host_pid != 0 && tgid == sp_obi_host_pid) {
         return true;
     }
+    if (sp_obi_host_pid_ns) {
+        return false;
+    }
 
     if (sp_obi_ns_pid != 0) {
         int ns_pid = 0;
@@ -149,11 +154,13 @@ static __always_inline bool sp_is_target_task(const struct task_struct *task) {
     int ns_pid = 0;
     int ns_ppid = 0;
     u32 ns_id = 0;
-    ns_pid_ppid((struct task_struct *)task, &ns_pid, &ns_ppid, &ns_id);
+    if (!sp_obi_host_pid_ns) {
+        ns_pid_ppid((struct task_struct *)task, &ns_pid, &ns_ppid, &ns_id);
 
-    u64 ns_key = ((u64)ns_id << 32) | (u32)ns_pid;
-    if (bpf_map_lookup_elem(&sp_target_pids, &ns_key) != NULL) {
-        return true;
+        u64 ns_key = ((u64)ns_id << 32) | (u32)ns_pid;
+        if (bpf_map_lookup_elem(&sp_target_pids, &ns_key) != NULL) {
+            return true;
+        }
     }
 
     // Cover children forked by a tracked target before userspace AllowPID updates sp_target_pids.
@@ -164,7 +171,7 @@ static __always_inline bool sp_is_target_task(const struct task_struct *task) {
         if (bpf_map_lookup_elem(&sp_target_pids, &parent_host_key) != NULL) {
             return true;
         }
-        if (ns_ppid > 0) {
+        if (!sp_obi_host_pid_ns && ns_ppid > 0) {
             u64 parent_ns_key = ((u64)ns_id << 32) | (u32)ns_ppid;
             if (bpf_map_lookup_elem(&sp_target_pids, &parent_ns_key) != NULL) {
                 return true;
@@ -179,7 +186,7 @@ static __always_inline u32 sp_caller_pid(const struct task_struct *task) {
     if (!task) {
         return 0;
     }
-    if (sp_obi_ns_id != 0) {
+    if (!sp_obi_host_pid_ns && sp_obi_ns_id != 0) {
         int ns_pid = 0;
         int ns_ppid = 0;
         u32 ns_id = 0;

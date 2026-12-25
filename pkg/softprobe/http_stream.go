@@ -300,7 +300,7 @@ func (s *streamedForward) requestBodyComplete() bool {
 }
 
 func (h *HTTPProtocolHandler) hasActiveReplaySessions() bool {
-	return h.replayRegistry != nil && h.replayRegistry.Len() > 0
+	return h.replayRegistry != nil && h.replayRegistry.HasEntries()
 }
 
 func (h *HTTPProtocolHandler) forwardLiveRequestStreaming(

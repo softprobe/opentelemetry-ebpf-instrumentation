@@ -771,16 +771,22 @@ func lookupWriteInFrameRange(tracker *WriteContextTracker, sockCookie, rawStart,
 		return SocketWriteContext{}, false
 	}
 	pollEnd := max(rawEnd, rawStart+1)
-	wctx, ok := tracker.LookupInRange(sockCookie, rawStart, pollEnd)
+	identity, ok := tracker.LookupIdentityInRange(sockCookie, rawStart, pollEnd)
 	if !ok {
 		return SocketWriteContext{}, false
 	}
-	if rawStart > 0 && wctx.PayloadLen > 0 {
-		if wctx.ByteOffset+uint64(wctx.PayloadLen) <= rawStart {
+	if rawStart > 0 && identity.PayloadLen > 0 {
+		if identity.ByteOffset+uint64(identity.PayloadLen) <= rawStart {
 			return SocketWriteContext{}, false
 		}
 	}
-	return wctx, true
+	return SocketWriteContext{
+		SockCookie:   sockCookie,
+		ByteOffset:   identity.ByteOffset,
+		PayloadLen:   identity.PayloadLen,
+		TraceID:      identity.TraceID,
+		ServerSpanID: identity.ServerSpanID,
+	}, true
 }
 
 func isRedisSessionCommand(cmd string) bool {

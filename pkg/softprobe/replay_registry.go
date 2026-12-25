@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/hashicorp/golang-lru/v2/expirable"
@@ -116,8 +117,10 @@ func cloneOperationFilterMap(in OperationFilterMap) OperationFilterMap {
 }
 
 type ReplayRegistry struct {
-	ttl   time.Duration
-	cache *expirable.LRU[[16]byte, *ReplaySession]
+	ttl        time.Duration
+	cache      *expirable.LRU[[16]byte, *ReplaySession]
+	active     atomic.Int64
+	registerMu sync.Mutex
 }
 
 func NewReplayRegistry(maxEntries int, ttl time.Duration) *ReplayRegistry {
@@ -127,10 +130,11 @@ func NewReplayRegistry(maxEntries int, ttl time.Duration) *ReplayRegistry {
 	if ttl <= 0 {
 		ttl = DefaultReplayRegistryTTL
 	}
-	return &ReplayRegistry{
-		ttl:   ttl,
-		cache: expirable.NewLRU[[16]byte, *ReplaySession](maxEntries, nil, ttl),
-	}
+	registry := &ReplayRegistry{ttl: ttl}
+	registry.cache = expirable.NewLRU[[16]byte, *ReplaySession](maxEntries, func(_ [16]byte, _ *ReplaySession) {
+		registry.active.Add(-1)
+	}, ttl)
+	return registry
 }
 
 func (r *ReplayRegistry) Register(traceID [16]byte, session ReplaySession) *ReplaySession {
@@ -145,7 +149,13 @@ func (r *ReplayRegistry) Register(traceID [16]byte, session ReplaySession) *Repl
 	}
 	stored.ExclusionOps = cloneOperationFilterMap(session.ExclusionOps)
 	stored.InclusionOps = cloneOperationFilterMap(session.InclusionOps)
+	r.registerMu.Lock()
+	existed := r.cache.Contains(traceID)
 	r.cache.Add(traceID, &stored)
+	if !existed {
+		r.active.Add(1)
+	}
+	r.registerMu.Unlock()
 	return stored.Clone()
 }
 
@@ -200,6 +210,16 @@ func (r *ReplayRegistry) Delete(traceID [16]byte) bool {
 
 func (r *ReplayRegistry) Len() int {
 	return r.cache.Len()
+}
+
+// HasEntries reports whether any replay session is currently registered without
+// taking the underlying LRU lock. Expired entries are removed by the LRU
+// cleanup goroutine, so a stale true simply falls back to the locked path.
+func (r *ReplayRegistry) HasEntries() bool {
+	if r == nil {
+		return false
+	}
+	return r.active.Load() > 0
 }
 
 type SocketWriteKey struct {
@@ -270,21 +290,25 @@ func (t *WriteContextTracker) RecordWrite(w SocketWriteContext) {
 		}
 	}
 	if !replaced {
+		appendInOrder := len(ring.entries) == 0 || stored.ByteOffset >= ring.entries[len(ring.entries)-1].ByteOffset
 		if len(ring.entries) >= defaultPerSocketRingBound {
 			copy(ring.entries, ring.entries[1:])
 			ring.entries[len(ring.entries)-1] = stored
+			appendInOrder = stored.ByteOffset >= ring.entries[len(ring.entries)-2].ByteOffset
 		} else {
 			ring.entries = append(ring.entries, stored)
 		}
-		slices.SortFunc(ring.entries, func(a, b SocketWriteContext) int {
-			if a.ByteOffset < b.ByteOffset {
-				return -1
-			}
-			if a.ByteOffset > b.ByteOffset {
-				return 1
-			}
-			return 0
-		})
+		if !appendInOrder {
+			slices.SortFunc(ring.entries, func(a, b SocketWriteContext) int {
+				if a.ByteOffset < b.ByteOffset {
+					return -1
+				}
+				if a.ByteOffset > b.ByteOffset {
+					return 1
+				}
+				return 0
+			})
+		}
 	}
 	t.sockets.Add(stored.SockCookie, ring)
 }
@@ -360,6 +384,84 @@ func (t *WriteContextTracker) LookupInRange(sockCookie, startOffset, endOffset u
 	t.mu.RUnlock()
 
 	return t.LookupAtOffset(sockCookie, endOffset-1)
+}
+
+type socketWriteIdentity struct {
+	TraceID      [16]byte
+	ServerSpanID [8]byte
+	ByteOffset   uint64
+	PayloadLen   uint32
+}
+
+func (t *WriteContextTracker) LookupIdentityAtOffset(sockCookie, byteOffset uint64) (socketWriteIdentity, bool) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+
+	if w, ok := t.exact.Get(SocketWriteKey{SockCookie: sockCookie, ByteOffset: byteOffset}); ok {
+		return identityFromWriteContext(w), true
+	}
+
+	ring, ok := t.sockets.Get(sockCookie)
+	if !ok || ring == nil || len(ring.entries) == 0 {
+		return socketWriteIdentity{}, false
+	}
+
+	bestIdx := -1
+	for i, entry := range ring.entries {
+		if entry.ByteOffset > byteOffset {
+			break
+		}
+		bestIdx = i
+		spanEnd := entry.ByteOffset + uint64(max(entry.PayloadLen, 1))
+		if byteOffset < spanEnd {
+			return identityFromWriteContext(entry), true
+		}
+	}
+	if bestIdx >= 0 {
+		return identityFromWriteContext(ring.entries[bestIdx]), true
+	}
+	return socketWriteIdentity{}, false
+}
+
+func identityFromWriteContext(w SocketWriteContext) socketWriteIdentity {
+	return socketWriteIdentity{
+		TraceID:      w.TraceID,
+		ServerSpanID: w.ServerSpanID,
+		ByteOffset:   w.ByteOffset,
+		PayloadLen:   w.PayloadLen,
+	}
+}
+
+func (t *WriteContextTracker) LookupIdentityInRange(sockCookie, startOffset, endOffset uint64) (socketWriteIdentity, bool) {
+	if endOffset <= startOffset {
+		return t.LookupIdentityAtOffset(sockCookie, startOffset)
+	}
+
+	t.mu.RLock()
+	ring, ok := t.sockets.Get(sockCookie)
+	if ok && ring != nil && len(ring.entries) > 0 {
+		var fallback *SocketWriteContext
+		for _, entry := range slices.Backward(ring.entries) {
+			entryEnd := entry.ByteOffset + uint64(max(entry.PayloadLen, 1))
+			if entry.ByteOffset < endOffset && entryEnd > startOffset {
+				if entry.TraceID != ([16]byte{}) {
+					t.mu.RUnlock()
+					return identityFromWriteContext(entry), true
+				}
+				if fallback == nil {
+					cp := entry
+					fallback = &cp
+				}
+			}
+		}
+		if fallback != nil {
+			t.mu.RUnlock()
+			return identityFromWriteContext(*fallback), true
+		}
+	}
+	t.mu.RUnlock()
+
+	return t.LookupIdentityAtOffset(sockCookie, endOffset-1)
 }
 
 func (t *WriteContextTracker) EvictSocket(sockCookie uint64) {

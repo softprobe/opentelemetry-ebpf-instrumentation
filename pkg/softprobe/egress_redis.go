@@ -237,7 +237,7 @@ func (h *RedisProtocolHandler) resolveSocketSession(
 		return wctx.TraceID, wctx.ServerSpanID, nil, false
 	}
 
-	if h.replayRegistry != nil && h.replayRegistry.Len() > 0 {
+	if h.replayRegistry != nil && h.replayRegistry.HasEntries() {
 		deadline := time.Now().Add(100 * time.Millisecond)
 		for time.Now().Before(deadline) {
 			if ctx.Err() != nil {

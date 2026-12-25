@@ -299,15 +299,18 @@ func generateTracesWithAttributes(
 	}
 	resourceAttrsMap.MoveTo(rs.Resource().Attributes())
 
+	observedReplay := make([]bool, len(spans))
 	if softprobeEnricher != nil {
-		for _, item := range spans {
+		for i, item := range spans {
 			if item.Span != nil && item.Span.TraceID.IsValid() && item.Span.SpanID.IsValid() {
-				softprobeEnricher.ObserveServerSpan(item.Span, [16]byte(item.Span.TraceID), [8]byte(item.Span.SpanID))
+				observedReplay[i] = softprobeEnricher.ObserveServerSpanPrepared(item.Span, [16]byte(item.Span.TraceID), [8]byte(item.Span.SpanID))
 			}
 		}
 	}
 
-	for _, spanWithAttributes := range spans {
+	var normalScope ptrace.ScopeSpans
+	var normalScopeReady bool
+	for spanIndex, spanWithAttributes := range spans {
 		span := spanWithAttributes.Span
 		attrs := spanWithAttributes.Attributes
 
@@ -318,10 +321,14 @@ func generateTracesWithAttributes(
 			continue
 		}
 
-		ss := rs.ScopeSpans().AppendEmpty()
-		ss.SetSchemaUrl(attr.OBISchemaURL)
-		ss.Scope().SetName(reporterName)
-		ss.Scope().SetVersion(attr.TelemetryDistroVersion())
+		if !normalScopeReady {
+			normalScope = rs.ScopeSpans().AppendEmpty()
+			normalScope.SetSchemaUrl(attr.OBISchemaURL)
+			normalScope.Scope().SetName(reporterName)
+			normalScope.Scope().SetVersion(attr.TelemetryDistroVersion())
+			normalScopeReady = true
+		}
+		ss := normalScope
 
 		t := span.Timings()
 		start := spanStartTime(t)
@@ -347,7 +354,7 @@ func generateTracesWithAttributes(
 
 		var spRes softprobe.EnrichResult
 		if softprobeEnricher != nil {
-			spRes = softprobeEnricher.EnrichSpan(span, [16]byte(traceID), [8]byte(spanID), start.UnixNano(), t.End.UnixNano())
+			spRes = softprobeEnricher.EnrichSpanPrepared(span, [16]byte(traceID), [8]byte(spanID), start.UnixNano(), t.End.UnixNano(), observedReplay[spanIndex])
 		}
 
 		// Create a parent span for the whole request session
@@ -364,23 +371,24 @@ func generateTracesWithAttributes(
 			s.SetParentSpanID(pcommon.SpanID(span.ParentSpanID))
 		}
 
-		// Set span attributes
-		m := AttrsToMap(attrs)
-		// db.response.error is not a spec attribute, we use it only for
-		// populating the span status message if it's allowed
-		// we fetch it's value and remove it from the final span attributes
-		var dbResponseError string
-		if dbErr, ok := m.Get(string(attr.DBResponseError.OTEL())); ok {
-			dbResponseError = request.SpanDBStatusMessage(span, dbErr.AsString())
+		// Set span attributes. db.response.error and the GenAI error control
+		// key are consumed for status handling and omitted from the span.
+		var (
+			dbResponseError            string
+			genAIResponseErrorSelected bool
+			dbErrKey                   = attr.DBResponseError.OTEL()
+		)
+		for _, kv := range attrs {
+			switch kv.Key {
+			case dbErrKey:
+				dbResponseError = request.SpanDBStatusMessage(span, kv.Value.AsString())
+			case genAIResponseErrorControlKey:
+				genAIResponseErrorSelected = kv.Value.Type() == attribute.BOOL && kv.Value.AsBool()
+			}
 		}
-		m.Remove(string(attr.DBResponseError.OTEL()))
-		var genAIResponseErrorSelected bool
-		if control, ok := m.Get(string(genAIResponseErrorControlKey)); ok {
-			genAIResponseErrorSelected = control.Type() == pcommon.ValueTypeBool && control.Bool()
-		}
-		m.Remove(string(genAIResponseErrorControlKey))
-		m.MoveTo(s.Attributes())
-		applySoftprobeSpanAttributes(s.Attributes(), spRes.Attributes)
+		s.Attributes().EnsureCapacity(s.Attributes().Len() + len(attrs) + softprobeAttributesCapacity(spRes.OTLPAttributes))
+		addAttrsToMapSkipping(attrs, s.Attributes(), dbErrKey, genAIResponseErrorControlKey)
+		applySoftprobeSpanAttributes(s.Attributes(), spRes.OTLPAttributes)
 
 		// Set status code
 		statusCode := CodeToStatusCode(request.SpanStatusCode(span))
@@ -491,20 +499,55 @@ func createSubSpans(span *request.Span, parentSpanID pcommon.SpanID, traceID pco
 	appendSpanLinks(spP, span.Links)
 }
 
-func applySoftprobeSpanAttributes(dst pcommon.Map, attrs map[string]any) {
-	for k, v := range attrs {
-		switch tv := v.(type) {
-		case string:
-			dst.PutStr(k, tv)
-		case int:
-			dst.PutInt(k, int64(tv))
-		case int64:
-			dst.PutInt(k, tv)
-		case bool:
-			dst.PutBool(k, tv)
-		case float64:
-			dst.PutDouble(k, tv)
+func softprobeAttributesCapacity(attrs *softprobe.OTLPSpanAttributes) int {
+	if attrs == nil {
+		return 0
+	}
+	capacity := 15
+	for _, present := range []bool{attrs.SessionID != "", attrs.ReplayID != "", attrs.TagsJSON != "", attrs.Seq != nil, attrs.SpanCountStarted != nil, attrs.SpanCountDropped != nil} {
+		if present {
+			capacity++
 		}
+	}
+	return capacity
+}
+
+func applySoftprobeSpanAttributes(dst pcommon.Map, attrs *softprobe.OTLPSpanAttributes) {
+	if attrs == nil {
+		return
+	}
+	dst.PutStr(softprobe.OTLPAttrAppID, attrs.AppID)
+	dst.PutStr(softprobe.OTLPAttrCategoryType, attrs.CategoryType)
+	dst.PutStr(softprobe.OTLPAttrTraceID, attrs.TraceID)
+	dst.PutStr(softprobe.OTLPAttrSpanID, attrs.SpanID)
+	dst.PutStr(softprobe.OTLPAttrParentSpanID, attrs.ParentSpanID)
+	dst.PutStr(softprobe.OTLPAttrSegmentID, attrs.SegmentID)
+	dst.PutStr(softprobe.OTLPAttrSpanKind, attrs.SpanKind)
+	dst.PutStr(softprobe.OTLPAttrOperationName, attrs.OperationName)
+	dst.PutStr(softprobe.OTLPAttrOperation, attrs.Operation)
+	dst.PutStr(softprobe.OTLPAttrMocker, attrs.Mocker)
+	dst.PutInt(softprobe.OTLPAttrCreationTime, attrs.CreationTime)
+	dst.PutInt(softprobe.OTLPAttrRecordEnvironment, int64(attrs.RecordEnvironment))
+	dst.PutStr(softprobe.OTLPAttrRecordVersion, attrs.RecordVersion)
+	dst.PutStr(softprobe.OTLPAttrTargetRequestJSON, attrs.TargetRequestJSON)
+	dst.PutStr(softprobe.OTLPAttrTargetResponseJSON, attrs.TargetResponseJSON)
+	if attrs.SessionID != "" {
+		dst.PutStr(softprobe.OTLPAttrSessionID, attrs.SessionID)
+	}
+	if attrs.ReplayID != "" {
+		dst.PutStr(softprobe.OTLPAttrReplayID, attrs.ReplayID)
+	}
+	if attrs.TagsJSON != "" {
+		dst.PutStr(softprobe.OTLPAttrTagsJSON, attrs.TagsJSON)
+	}
+	if attrs.Seq != nil {
+		dst.PutInt(softprobe.OTLPAttrSeq, int64(*attrs.Seq))
+	}
+	if attrs.SpanCountStarted != nil {
+		dst.PutInt(softprobe.OTLPAttrSpanCountStarted, int64(*attrs.SpanCountStarted))
+	}
+	if attrs.SpanCountDropped != nil {
+		dst.PutInt(softprobe.OTLPAttrSpanCountDropped, int64(*attrs.SpanCountDropped))
 	}
 }
 
@@ -549,20 +592,33 @@ func AttrsToMap(attrs []attribute.KeyValue) pcommon.Map {
 func addAttrsToMap(attrs []attribute.KeyValue, dst pcommon.Map) {
 	dst.EnsureCapacity(dst.Len() + len(attrs))
 	for _, attr := range attrs {
-		switch v := attr.Value.AsInterface().(type) {
-		case string:
-			dst.PutStr(string(attr.Key), v)
-		case int64:
-			dst.PutInt(string(attr.Key), v)
-		case float64:
-			dst.PutDouble(string(attr.Key), v)
-		case bool:
-			dst.PutBool(string(attr.Key), v)
-		case []string:
-			s := dst.PutEmptySlice(string(attr.Key))
-			for _, val := range v {
-				s.AppendEmpty().SetStr(val)
-			}
+		putAttributeValue(attr, dst)
+	}
+}
+
+func addAttrsToMapSkipping(attrs []attribute.KeyValue, dst pcommon.Map, skipA, skipB attribute.Key) {
+	for _, attr := range attrs {
+		if attr.Key == skipA || attr.Key == skipB {
+			continue
+		}
+		putAttributeValue(attr, dst)
+	}
+}
+
+func putAttributeValue(attr attribute.KeyValue, dst pcommon.Map) {
+	switch v := attr.Value.AsInterface().(type) {
+	case string:
+		dst.PutStr(string(attr.Key), v)
+	case int64:
+		dst.PutInt(string(attr.Key), v)
+	case float64:
+		dst.PutDouble(string(attr.Key), v)
+	case bool:
+		dst.PutBool(string(attr.Key), v)
+	case []string:
+		s := dst.PutEmptySlice(string(attr.Key))
+		for _, val := range v {
+			s.AppendEmpty().SetStr(val)
 		}
 	}
 }

@@ -683,6 +683,10 @@ func (p *Tracer) constants() map[string]any {
 	}
 
 	hostPID, nsPID, nsID := currentProcessIdentity()
+	hostPIDNamespace := uint32(0)
+	if currentProcessInHostPIDNamespace(hostPID, nsPID) {
+		hostPIDNamespace = 1
+	}
 	ingressPort := uint16(0)
 	if p.cfg.Softprobe.IngressProxyPort > 0 && p.cfg.Softprobe.IngressProxyPort <= 65535 {
 		ingressPort = uint16(p.cfg.Softprobe.IngressProxyPort)
@@ -699,6 +703,7 @@ func (p *Tracer) constants() map[string]any {
 		"sp_obi_host_pid":       hostPID,
 		"sp_obi_ns_pid":         nsPID,
 		"sp_obi_ns_id":          nsID,
+		"sp_obi_host_pid_ns":    hostPIDNamespace,
 		"sp_ingress_proxy_port": ingressPort,
 		"sp_egress_proxy_port":  egressPort,
 	}
@@ -1050,4 +1055,19 @@ func parseProcNetTCPListeners(path string, socketInodes map[string]struct{}) []u
 		ports = append(ports, uint16(portVal))
 	}
 	return ports
+}
+
+func currentProcessInHostPIDNamespace(hostPID, nsPID uint32) bool {
+	// Prefer comparing PID namespace inodes with PID 1. Fall back to host/ns PID
+	// equality when either namespace link is unavailable.
+	selfStat, selfErr := os.Stat("/proc/self/ns/pid")
+	initStat, initErr := os.Stat("/proc/1/ns/pid")
+	if selfErr == nil && initErr == nil {
+		selfSys, selfOK := selfStat.Sys().(*syscall.Stat_t)
+		initSys, initOK := initStat.Sys().(*syscall.Stat_t)
+		if selfOK && initOK {
+			return selfSys.Ino == initSys.Ino
+		}
+	}
+	return hostPID != 0 && hostPID == nsPID
 }

@@ -392,7 +392,94 @@ func DecodeRedisReply(m *SpMocker) (*RedisReply, error) {
 	return &reply, nil
 }
 
-func BuildOTLPSpanAttributes(m *SpMocker) (map[string]any, error) {
+type OTLPSpanAttributes struct {
+	AppID              string
+	CategoryType       string
+	TraceID            string
+	SpanID             string
+	ParentSpanID       string
+	SegmentID          string
+	SpanKind           string
+	OperationName      string
+	Operation          string
+	Mocker             string
+	CreationTime       int64
+	RecordEnvironment  int
+	RecordVersion      string
+	TargetRequestJSON  string
+	TargetResponseJSON string
+	SessionID          string
+	ReplayID           string
+	TagsJSON           string
+	Seq                *int
+	SpanCountStarted   *int
+	SpanCountDropped   *int
+}
+
+type spMockerJSON struct {
+	ID                string            `json:"id,omitempty"`
+	CategoryType      MockCategoryType  `json:"categoryType"`
+	ReplayID          string            `json:"replayId,omitempty"`
+	TraceID           string            `json:"traceId,omitempty"`
+	AppID             string            `json:"appId,omitempty"`
+	RecordEnvironment int               `json:"recordEnvironment"`
+	SessionID         string            `json:"sessionId,omitempty"`
+	SpanID            string            `json:"spanId,omitempty"`
+	ParentSpanID      string            `json:"parentSpanId,omitempty"`
+	SegmentID         string            `json:"segmentId,omitempty"`
+	SpanKind          string            `json:"spanKind,omitempty"`
+	StartTimeNanos    int64             `json:"startTimeNanos,omitempty"`
+	EndTimeNanos      int64             `json:"endTimeNanos,omitempty"`
+	CreationTime      int64             `json:"creationTime"`
+	UpdateTime        int64             `json:"updateTime,omitempty"`
+	ExpirationTime    int64             `json:"expirationTime,omitempty"`
+	OperationName     string            `json:"operationName,omitempty"`
+	RecordVersion     string            `json:"recordVersion,omitempty"`
+	Tags              map[string]string `json:"tags,omitempty"`
+	UseMock           *bool             `json:"useMock,omitempty"`
+	Seq               *int              `json:"seq,omitempty"`
+	SpanCountStarted  *int              `json:"spanCountStarted,omitempty"`
+	SpanCountDropped  *int              `json:"spanCountDropped,omitempty"`
+	TargetRequest     json.RawMessage   `json:"targetRequest,omitempty"`
+	TargetResponse    json.RawMessage   `json:"targetResponse,omitempty"`
+}
+
+func marshalSpMockerWithTargets(m *SpMocker, reqJSON, respJSON []byte) ([]byte, error) {
+	shadow := spMockerJSON{
+		ID:                m.ID,
+		CategoryType:      m.CategoryType,
+		ReplayID:          m.ReplayID,
+		TraceID:           m.TraceID,
+		AppID:             m.AppID,
+		RecordEnvironment: m.RecordEnvironment,
+		SessionID:         m.SessionID,
+		SpanID:            m.SpanID,
+		ParentSpanID:      m.ParentSpanID,
+		SegmentID:         m.SegmentID,
+		SpanKind:          m.SpanKind,
+		StartTimeNanos:    m.StartTimeNanos,
+		EndTimeNanos:      m.EndTimeNanos,
+		CreationTime:      m.CreationTime,
+		UpdateTime:        m.UpdateTime,
+		ExpirationTime:    m.ExpirationTime,
+		OperationName:     m.OperationName,
+		RecordVersion:     m.RecordVersion,
+		Tags:              m.Tags,
+		UseMock:           m.UseMock,
+		Seq:               m.Seq,
+		SpanCountStarted:  m.SpanCountStarted,
+		SpanCountDropped:  m.SpanCountDropped,
+	}
+	if m.TargetRequest != nil {
+		shadow.TargetRequest = reqJSON
+	}
+	if m.TargetResponse != nil {
+		shadow.TargetResponse = respJSON
+	}
+	return json.Marshal(shadow)
+}
+
+func BuildOTLPSpanAttributeData(m *SpMocker) (*OTLPSpanAttributes, error) {
 	if m == nil {
 		return nil, errors.New("nil SpMocker")
 	}
@@ -414,49 +501,84 @@ func BuildOTLPSpanAttributes(m *SpMocker) (map[string]any, error) {
 	if err != nil {
 		return nil, fmt.Errorf("marshaling sp_target_response_json: %w", err)
 	}
-	mockerJSON, err := json.Marshal(m)
+	mockerJSON, err := marshalSpMockerWithTargets(m, reqJSON, respJSON)
 	if err != nil {
 		return nil, fmt.Errorf("marshaling sp_mocker: %w", err)
 	}
 
-	attrs := map[string]any{
-		OTLPAttrAppID:              m.AppID,
-		OTLPAttrCategoryType:       m.CategoryType.Name,
-		OTLPAttrTraceID:            m.TraceID,
-		OTLPAttrSpanID:             m.SpanID,
-		OTLPAttrParentSpanID:       m.ParentSpanID,
-		OTLPAttrSegmentID:          m.SegmentID,
-		OTLPAttrSpanKind:           m.SpanKind,
-		OTLPAttrOperationName:      m.OperationName,
-		OTLPAttrOperation:          m.OperationName,
-		OTLPAttrMocker:             string(mockerJSON),
-		OTLPAttrCreationTime:       m.CreationTime,
-		OTLPAttrRecordEnvironment:  m.RecordEnvironment,
-		OTLPAttrRecordVersion:      m.RecordVersion,
-		OTLPAttrTargetRequestJSON:  string(reqJSON),
-		OTLPAttrTargetResponseJSON: string(respJSON),
-	}
-	if m.SessionID != "" {
-		attrs[OTLPAttrSessionID] = m.SessionID
-	}
-	if m.ReplayID != "" {
-		attrs[OTLPAttrReplayID] = m.ReplayID
+	attrs := &OTLPSpanAttributes{
+		AppID:              m.AppID,
+		CategoryType:       m.CategoryType.Name,
+		TraceID:            m.TraceID,
+		SpanID:             m.SpanID,
+		ParentSpanID:       m.ParentSpanID,
+		SegmentID:          m.SegmentID,
+		SpanKind:           m.SpanKind,
+		OperationName:      m.OperationName,
+		Operation:          m.OperationName,
+		Mocker:             string(mockerJSON),
+		CreationTime:       m.CreationTime,
+		RecordEnvironment:  m.RecordEnvironment,
+		RecordVersion:      m.RecordVersion,
+		TargetRequestJSON:  string(reqJSON),
+		TargetResponseJSON: string(respJSON),
+		SessionID:          m.SessionID,
+		ReplayID:           m.ReplayID,
+		Seq:                m.Seq,
+		SpanCountStarted:   m.SpanCountStarted,
+		SpanCountDropped:   m.SpanCountDropped,
 	}
 	if len(m.Tags) > 0 {
 		tagsJSON, err := json.Marshal(m.Tags)
 		if err != nil {
 			return nil, fmt.Errorf("marshaling sp_tags_json: %w", err)
 		}
-		attrs[OTLPAttrTagsJSON] = string(tagsJSON)
+		attrs.TagsJSON = string(tagsJSON)
 	}
-	if m.Seq != nil {
-		attrs[OTLPAttrSeq] = *m.Seq
+	return attrs, nil
+}
+
+// BuildOTLPSpanAttributes builds the legacy map form of OTLP span attributes.
+// New hot paths should use BuildOTLPSpanAttributeData directly.
+func BuildOTLPSpanAttributes(m *SpMocker) (map[string]any, error) {
+	data, err := BuildOTLPSpanAttributeData(m)
+	if err != nil {
+		return nil, err
 	}
-	if m.SpanCountStarted != nil {
-		attrs[OTLPAttrSpanCountStarted] = *m.SpanCountStarted
+	attrs := map[string]any{
+		OTLPAttrAppID:              data.AppID,
+		OTLPAttrCategoryType:       data.CategoryType,
+		OTLPAttrTraceID:            data.TraceID,
+		OTLPAttrSpanID:             data.SpanID,
+		OTLPAttrParentSpanID:       data.ParentSpanID,
+		OTLPAttrSegmentID:          data.SegmentID,
+		OTLPAttrSpanKind:           data.SpanKind,
+		OTLPAttrOperationName:      data.OperationName,
+		OTLPAttrOperation:          data.Operation,
+		OTLPAttrMocker:             data.Mocker,
+		OTLPAttrCreationTime:       data.CreationTime,
+		OTLPAttrRecordEnvironment:  data.RecordEnvironment,
+		OTLPAttrRecordVersion:      data.RecordVersion,
+		OTLPAttrTargetRequestJSON:  data.TargetRequestJSON,
+		OTLPAttrTargetResponseJSON: data.TargetResponseJSON,
 	}
-	if m.SpanCountDropped != nil {
-		attrs[OTLPAttrSpanCountDropped] = *m.SpanCountDropped
+	if data.SessionID != "" {
+		attrs[OTLPAttrSessionID] = data.SessionID
+	}
+	if data.ReplayID != "" {
+		attrs[OTLPAttrReplayID] = data.ReplayID
+	}
+	if data.TagsJSON != "" {
+		attrs[OTLPAttrTagsJSON] = data.TagsJSON
+	}
+	if data.Seq != nil {
+		attrs[OTLPAttrSeq] = *data.Seq
+	}
+	if data.SpanCountStarted != nil {
+		attrs[OTLPAttrSpanCountStarted] = *data.SpanCountStarted
+	}
+	if data.SpanCountDropped != nil {
+		attrs[OTLPAttrSpanCountDropped] = *data.SpanCountDropped
 	}
 	return attrs, nil
 }
