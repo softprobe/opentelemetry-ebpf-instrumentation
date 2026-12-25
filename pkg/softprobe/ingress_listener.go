@@ -246,7 +246,8 @@ func (l *IngressListener) handleConn(ctx context.Context, inConn net.Conn) {
 		return
 	}
 
-	inBuf := bufio.NewReaderSize(inConn, defaultProxyBufSize)
+	inBuf := acquireProxyReader(inConn, 0)
+	defer releaseProxyReader(inBuf)
 	_ = inConn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	peek, err := inBuf.Peek(min(defaultProxyBufSize, 4))
 	_ = inConn.SetReadDeadline(time.Time{})
@@ -267,15 +268,38 @@ func (l *IngressListener) handleConn(ctx context.Context, inConn net.Conn) {
 		return
 	}
 
+	inWriter := acquireProxyWriter(inConn)
+	defer releaseProxyWriter(inWriter)
+	if ingressFastPathEnabled {
+		fastRes := l.handleIngressFastPath(ctx, inConn, inWriter, inBuf, targetAddr)
+		if fastRes.handled {
+			return
+		}
+		if fastRes.fallback != nil {
+			fallback := fastRes.fallback
+			defer releaseProxyReader(fallback)
+			inBuf = fallback
+		}
+	}
+
 	var (
-		appConn net.Conn
-		appBuf  *bufio.Reader
+		appConn   net.Conn
+		appBuf    *bufio.Reader
+		appWriter *bufio.Writer
 	)
 	closeAppConn := func() {
+		if appWriter != nil {
+			_ = appWriter.Flush()
+			releaseProxyWriter(appWriter)
+			appWriter = nil
+		}
+		if appBuf != nil {
+			releaseProxyReader(appBuf)
+			appBuf = nil
+		}
 		if appConn != nil {
 			_ = appConn.Close()
 			appConn = nil
-			appBuf = nil
 		}
 	}
 	defer closeAppConn()
@@ -289,7 +313,8 @@ func (l *IngressListener) handleConn(ctx context.Context, inConn net.Conn) {
 			return dialErr
 		}
 		appConn = dialed
-		appBuf = bufio.NewReaderSize(appConn, defaultProxyBufSize)
+		appBuf = acquireProxyReader(appConn, 0)
+		appWriter = acquireProxyWriter(appConn)
 		return nil
 	}
 
@@ -301,14 +326,18 @@ func (l *IngressListener) handleConn(ctx context.Context, inConn net.Conn) {
 
 		if err := ensureAppConn(); err != nil {
 			_ = req.Body.Close()
-			l.writeGatewayError(inConn, req)
+			l.writeGatewayError(inWriter, req)
 			return
 		}
 
 		meta, isReplay := ExtractInboundReplay(req.Header)
 		if !isReplay {
 			upgrade := isUpgradeRequest(req)
-			if writeErr := req.Write(appConn); writeErr != nil {
+			writeErr := req.Write(appWriter)
+			if writeErr == nil {
+				writeErr = appWriter.Flush()
+			}
+			if writeErr != nil {
 				_ = req.Body.Close()
 				return
 			}
@@ -322,7 +351,10 @@ func (l *IngressListener) handleConn(ctx context.Context, inConn net.Conn) {
 			if respErr != nil {
 				return
 			}
-			writeRespErr := resp.Write(inConn)
+			writeRespErr := resp.Write(inWriter)
+			if writeRespErr == nil {
+				writeRespErr = inWriter.Flush()
+			}
 			_ = resp.Body.Close()
 			if writeRespErr != nil || req.Close || resp.Close {
 				return
@@ -330,7 +362,7 @@ func (l *IngressListener) handleConn(ctx context.Context, inConn net.Conn) {
 			continue
 		}
 
-		if cont := l.handleReplayRequest(ctx, inConn, appConn, appBuf, req, meta); !cont {
+		if cont := l.handleReplayRequest(ctx, inConn, inWriter, appConn, appWriter, appBuf, req, meta); !cont {
 			return
 		}
 	}
@@ -339,7 +371,9 @@ func (l *IngressListener) handleConn(ctx context.Context, inConn net.Conn) {
 func (l *IngressListener) handleReplayRequest(
 	ctx context.Context,
 	inConn net.Conn,
+	inWriter *bufio.Writer,
 	appConn net.Conn,
+	appWriter *bufio.Writer,
 	appBuf *bufio.Reader,
 	req *http.Request,
 	meta InboundReplayMetadata,
@@ -376,7 +410,10 @@ func (l *IngressListener) handleReplayRequest(
 	}
 
 	startTime := time.Now()
-	writeErr := req.Write(appConn)
+	writeErr := req.Write(appWriter)
+	if writeErr == nil {
+		writeErr = appWriter.Flush()
+	}
 	if origBody != nil {
 		_ = origBody.Close()
 	}
@@ -407,7 +444,10 @@ func (l *IngressListener) handleReplayRequest(
 	resp.Header.Set("Content-Length", strconv.Itoa(len(wireRespBody)))
 	resp.Body = io.NopCloser(bytes.NewReader(wireRespBody))
 
-	if err := resp.Write(inConn); err != nil {
+	if err := resp.Write(inWriter); err != nil {
+		return false
+	}
+	if err := inWriter.Flush(); err != nil {
 		return false
 	}
 	return !req.Close && !resp.Close
@@ -610,7 +650,7 @@ func isUpgradeRequest(req *http.Request) bool {
 	return false
 }
 
-func (l *IngressListener) writeGatewayError(inConn net.Conn, req *http.Request) {
+func (l *IngressListener) writeGatewayError(w *bufio.Writer, req *http.Request) {
 	body := []byte(`{"error":"softprobe ingress upstream unavailable"}`)
 	resp := &http.Response{
 		StatusCode:    http.StatusBadGateway,
@@ -625,7 +665,10 @@ func (l *IngressListener) writeGatewayError(inConn net.Conn, req *http.Request) 
 		Request:       req,
 	}
 	resp.Header.Set("Content-Type", "application/json")
-	_ = resp.Write(inConn)
+	if err := resp.Write(w); err != nil {
+		return
+	}
+	_ = w.Flush()
 }
 
 type boundedTeeReadCloser struct {

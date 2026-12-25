@@ -92,6 +92,20 @@ type pgFrontendMsg struct {
 	raw     []byte
 }
 
+func (s *pgConnState) setPreparedStatement(name string, st *pgPreparedStmt) {
+	if s.preparedStmts == nil {
+		s.preparedStmts = make(map[string]*pgPreparedStmt)
+	}
+	s.preparedStmts[name] = st
+}
+
+func (s *pgConnState) setPortal(name string, portal *pgPortal) {
+	if s.portals == nil {
+		s.portals = make(map[string]*pgPortal)
+	}
+	s.portals[name] = portal
+}
+
 type PostgresProtocolHandler struct {
 	cfg            Config
 	replayRegistry *ReplayRegistry
@@ -189,9 +203,7 @@ var errPostgresPassthroughHandled = errors.New("postgres passthrough handled")
 
 func (h *PostgresProtocolHandler) HandleConnection(ctx context.Context, oc OutgoingConnectionContext) error {
 	state := &pgConnState{
-		dbName:        "postgres",
-		preparedStmts: make(map[string]*pgPreparedStmt),
-		portals:       make(map[string]*pgPortal),
+		dbName: "postgres",
 	}
 	defer func() {
 		if state.upConn != nil {
@@ -703,7 +715,7 @@ func (h *PostgresProtocolHandler) applyFrontendStateUpdate(state *pgConnState, m
 		if prev, exists := state.preparedStmts[stmtName]; exists && prev.sql == sqlText {
 			existingCols = prev.columns
 		}
-		if meta, ok := h.metadataCache.Get(NormalizeSQL(sqlText)); ok {
+		if meta, ok := h.metadataCache.Get(normalizeSQLCached(sqlText)); ok {
 			if len(oids) == 0 && len(meta.paramOIDs) > 0 {
 				oids = slices.Clone(meta.paramOIDs)
 			}
@@ -711,12 +723,12 @@ func (h *PostgresProtocolHandler) applyFrontendStateUpdate(state *pgConnState, m
 				existingCols = slices.Clone(meta.columns)
 			}
 		}
-		state.preparedStmts[stmtName] = &pgPreparedStmt{
+		state.setPreparedStatement(stmtName, &pgPreparedStmt{
 			name:      stmtName,
 			sql:       sqlText,
 			paramOIDs: oids,
 			columns:   existingCols,
-		}
+		})
 	case 'B':
 		portalName, stmtName, params, resFormats, ok := parsePostgresBindPayload(m.payload, func(name string) []uint32 {
 			if st, exists := state.preparedStmts[name]; exists {
@@ -727,13 +739,13 @@ func (h *PostgresProtocolHandler) applyFrontendStateUpdate(state *pgConnState, m
 		if !ok {
 			return
 		}
-		state.portals[portalName] = &pgPortal{
+		state.setPortal(portalName, &pgPortal{
 			name:          portalName,
 			stmtName:      stmtName,
 			params:        params,
 			rawBind:       slices.Clone(m.payload),
 			resultFormats: resFormats,
-		}
+		})
 	case 'C':
 		if len(m.payload) < 2 {
 			return
@@ -1014,7 +1026,7 @@ func (h *PostgresProtocolHandler) replayExtendedBatch(
 				out.Write(encodePGParameterDescription(oids))
 				cols := st.columns
 				if len(cols) == 0 {
-					if meta, ok := h.metadataCache.Get(NormalizeSQL(st.sql)); ok && len(meta.columns) > 0 {
+					if meta, ok := h.metadataCache.Get(normalizeSQLCached(st.sql)); ok && len(meta.columns) > 0 {
 						cols = meta.columns
 					}
 				}
@@ -1277,7 +1289,7 @@ func (h *PostgresProtocolHandler) dialUpstream(ctx context.Context, origDst neti
 		return nil, errors.New("missing original destination for postgres upstream")
 	}
 	h.stats.UpstreamDials.Add(1)
-	return h.dialContext(ctx, "tcp", origDst.String())
+	return h.dialContext(ctx, upstreamDialNetwork(origDst.Addr()), origDst.String())
 }
 
 func (h *PostgresProtocolHandler) resolveSocketSession(

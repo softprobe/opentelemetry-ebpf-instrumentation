@@ -84,9 +84,14 @@ type tracesExporter interface {
 	ConsumeTraces(context.Context, ptrace.Traces) error
 }
 
+type traceClientLifecycle interface {
+	Start(context.Context) error
+	Stop(context.Context) error
+}
+
 type obiTracesExporter struct {
 	send          traceSender
-	client        otlptrace.Client
+	client        traceClientLifecycle
 	reporter      imetrics.Reporter
 	queue         chan queuedTraces
 	queueSize     int64
@@ -303,7 +308,7 @@ func (e *obiTracesExporter) runQueue(ctx context.Context) {
 	}
 }
 
-func newOBITracesExporter(cfg otelcfg.TracesConfig, reporter imetrics.Reporter, send traceSender, client otlptrace.Client) tracesExporter {
+func newOBITracesExporter(cfg otelcfg.TracesConfig, reporter imetrics.Reporter, send traceSender, client traceClientLifecycle) tracesExporter {
 	exporter := &obiTracesExporter{
 		send:     send,
 		client:   client,
@@ -335,7 +340,13 @@ func getTracesExporter(_ context.Context, cfg otelcfg.TracesConfig, reporter ime
 	}
 
 	switch cfg.GetProtocol() {
-	case otelcfg.ProtocolHTTPJSON, otelcfg.ProtocolHTTPProtobuf, "":
+	case otelcfg.ProtocolHTTPProtobuf, "":
+		client, err := newRawHTTPTraceClient(cfg, reporter)
+		if err != nil {
+			return nil, err
+		}
+		return newRawOTLPTracesExporter(cfg, reporter, client), nil
+	case otelcfg.ProtocolHTTPJSON:
 		client, err := newHTTPTraceClient(cfg, reporter)
 		if err != nil {
 			return nil, err
@@ -373,6 +384,17 @@ func newOTLPTracesExporter(cfg otelcfg.TracesConfig, reporter imetrics.Reporter,
 			return err
 		}
 		return client.UploadTraces(ctx, payload.ResourceSpans)
+	}
+	return newOBITracesExporter(cfg, reporter, send, client)
+}
+
+func newRawOTLPTracesExporter(cfg otelcfg.TracesConfig, reporter imetrics.Reporter, client rawTraceUploader) tracesExporter {
+	send := func(ctx context.Context, traces ptrace.Traces) error {
+		data, err := (&ptrace.ProtoMarshaler{}).MarshalTraces(traces)
+		if err != nil {
+			return err
+		}
+		return client.UploadRawTraces(ctx, data)
 	}
 	return newOBITracesExporter(cfg, reporter, send, client)
 }

@@ -4,6 +4,7 @@
 package softprobe // import "go.opentelemetry.io/obi/pkg/softprobe"
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -224,21 +225,66 @@ func (c *activityWriteConn) Write(p []byte) (int, error) {
 	if n > 0 {
 		c.activity.touch()
 	}
-	if c.timeout > 0 {
-		_ = c.Conn.SetWriteDeadline(time.Time{})
-	}
 	return n, err
 }
 
-func writeHTTP1Response(rwConn net.Conn, resp *http.Response, activity *streamActivity, idleTimeout time.Duration) error {
-	if activity == nil {
-		return resp.Write(rwConn)
+type headerFlushingWriter struct {
+	bw        *bufio.Writer
+	out       io.Writer
+	buffering bool
+}
+
+func (w *headerFlushingWriter) Write(p []byte) (int, error) {
+	if w.buffering {
+		return w.bw.Write(p)
 	}
-	return resp.Write(&activityWriteConn{
-		Conn:     rwConn,
-		activity: activity,
-		timeout:  idleTimeout,
-	})
+	return w.out.Write(p)
+}
+
+func (w *headerFlushingWriter) flushHeaders() error {
+	if !w.buffering {
+		return nil
+	}
+	w.buffering = false
+	return w.bw.Flush()
+}
+
+type flushHeaderBody struct {
+	io.ReadCloser
+	start func() error
+	once  sync.Once
+	err   error
+}
+
+func (b *flushHeaderBody) Read(p []byte) (int, error) {
+	b.once.Do(func() { b.err = b.start() })
+	if b.err != nil {
+		return 0, b.err
+	}
+	return b.ReadCloser.Read(p)
+}
+
+func writeHTTP1Response(rwConn net.Conn, resp *http.Response, activity *streamActivity, idleTimeout time.Duration) error {
+	var out io.Writer = rwConn
+	if activity != nil {
+		out = &activityWriteConn{
+			Conn:     rwConn,
+			activity: activity,
+			timeout:  idleTimeout,
+		}
+		defer func() { _ = rwConn.SetWriteDeadline(time.Time{}) }()
+	}
+	bw := acquireProxyWriter(out)
+	defer releaseProxyWriter(bw)
+	hw := &headerFlushingWriter{bw: bw, out: out, buffering: true}
+	if resp.Body != nil && resp.Body != http.NoBody {
+		resp.Body = &flushHeaderBody{ReadCloser: resp.Body, start: hw.flushHeaders}
+	}
+	err := resp.Write(hw)
+	if err == nil {
+		err = hw.flushHeaders()
+	}
+	return err
 }
 
 type streamedForward struct {

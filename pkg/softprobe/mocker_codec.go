@@ -251,7 +251,7 @@ func BuildDatabaseMocker(meta SpanMetadata, ex DatabaseExchange) (*SpMocker, err
 	// canonicalizes db@table@Action@query identically on record and replay.
 	m := baseMocker(CategoryDatabase, SpanKindClient, DatabaseQueryOperationName, meta)
 	m.TargetRequest = &Target{
-		Body:       NormalizeSQL(ex.SQL),
+		Body:       normalizeSQLCached(ex.SQL),
 		Attributes: reqAttrs,
 	}
 

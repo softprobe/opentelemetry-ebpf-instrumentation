@@ -94,8 +94,18 @@ type mysqlConnState struct {
 	clientFlags         uint32
 	deprecateEOF        bool
 	upConn              net.Conn
+	clientPktBuf        []byte
+	upPktBuf            []byte
+	responseBuf         bytes.Buffer
 	preparedStmts       map[uint32]*mysqlPreparedStmt
 	nextSyntheticStmtID uint32
+}
+
+func (s *mysqlConnState) setPreparedStatement(stmtID uint32, st *mysqlPreparedStmt) {
+	if s.preparedStmts == nil {
+		s.preparedStmts = make(map[uint32]*mysqlPreparedStmt)
+	}
+	s.preparedStmts[stmtID] = st
 }
 
 type MySQLProtocolHandler struct {
@@ -169,7 +179,6 @@ var errMySQLTLSHandled = errors.New("mysql tls handled")
 func (h *MySQLProtocolHandler) HandleConnection(ctx context.Context, oc OutgoingConnectionContext) error {
 	state := &mysqlConnState{
 		dbName:              "default",
-		preparedStmts:       make(map[uint32]*mysqlPreparedStmt),
 		nextSyntheticStmtID: 100000,
 	}
 	defer func() {
@@ -198,7 +207,7 @@ func (h *MySQLProtocolHandler) handleHandshake(ctx context.Context, oc OutgoingC
 	}
 	state.upConn = upConn
 
-	greetingPayload, seq, _, err := readMySQLWirePacket(upConn)
+	greetingPayload, seq, _, err := readMySQLWirePacketInto(upConn, &state.upPktBuf)
 	if err != nil {
 		_ = upConn.Close()
 		state.upConn = nil
@@ -213,7 +222,7 @@ func (h *MySQLProtocolHandler) handleHandshake(ctx context.Context, oc OutgoingC
 		return err
 	}
 
-	clientResp, clientSeq, clientRaw, err := readMySQLWirePacket(oc.BufReader)
+	clientResp, clientSeq, clientRaw, err := readMySQLWirePacketInto(oc.BufReader, &state.clientPktBuf)
 	if err != nil {
 		if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
 			return err
@@ -237,7 +246,7 @@ func (h *MySQLProtocolHandler) handleHandshake(ctx context.Context, oc OutgoingC
 	}
 
 	for {
-		srvPayload, srvSeq, srvRaw, rErr := readMySQLWirePacket(upConn)
+		srvPayload, srvSeq, srvRaw, rErr := readMySQLWirePacketInto(upConn, &state.upPktBuf)
 		if rErr != nil {
 			return rErr
 		}
@@ -258,7 +267,7 @@ func (h *MySQLProtocolHandler) handleHandshake(ctx context.Context, oc OutgoingC
 			if len(srvPayload) == 2 && srvPayload[1] == 0x03 {
 				continue
 			}
-			_, _, cRaw, cErr := readMySQLWirePacket(oc.BufReader)
+			_, _, cRaw, cErr := readMySQLWirePacketInto(oc.BufReader, &state.clientPktBuf)
 			if cErr != nil {
 				return cErr
 			}
@@ -266,7 +275,7 @@ func (h *MySQLProtocolHandler) handleHandshake(ctx context.Context, oc OutgoingC
 				return wErr
 			}
 		case 0xfe:
-			_, _, cRaw, cErr := readMySQLWirePacket(oc.BufReader)
+			_, _, cRaw, cErr := readMySQLWirePacketInto(oc.BufReader, &state.clientPktBuf)
 			if cErr != nil {
 				return cErr
 			}
@@ -294,7 +303,7 @@ func (h *MySQLProtocolHandler) completeSyntheticHandshake(oc OutgoingConnectionC
 	if _, err := oc.ClientConn.Write(encodeMySQLWirePacket(0, greeting)); err != nil {
 		return err
 	}
-	clientResp, clientSeq, _, err := readMySQLWirePacket(oc.BufReader)
+	clientResp, clientSeq, _, err := readMySQLWirePacketInto(oc.BufReader, &state.clientPktBuf)
 	if err != nil {
 		return err
 	}
@@ -353,22 +362,25 @@ func mysqlHandshakeRequestsSSL(payload []byte) bool {
 }
 
 func stripMySQLGreetingCapabilities(greeting []byte) []byte {
-	out := slices.Clone(greeting)
-	if len(out) < 15 || out[0] != 0x0a {
-		return out
+	if len(greeting) < 15 || greeting[0] != 0x0a {
+		return greeting
 	}
-	_, pos, ok := readCString(out, 1)
+	_, pos, ok := readCString(greeting, 1)
 	if !ok {
-		return out
+		return greeting
 	}
 	pos += 4 + 8 + 1
-	if pos+7 > len(out) {
-		return out
+	if pos+7 > len(greeting) {
+		return greeting
 	}
-	capLow := binary.LittleEndian.Uint16(out[pos : pos+2])
-	capHigh := binary.LittleEndian.Uint16(out[pos+5 : pos+7])
-	capFull := (uint32(capHigh)<<16 | uint32(capLow)) &^
-		(mysqlCapCompress | mysqlCapDeprecateEOF | mysqlCapZstdCompression | mysqlCapQueryAttributes)
+	capLow := binary.LittleEndian.Uint16(greeting[pos : pos+2])
+	capHigh := binary.LittleEndian.Uint16(greeting[pos+5 : pos+7])
+	stripMask := uint32(mysqlCapCompress | mysqlCapDeprecateEOF | mysqlCapZstdCompression | mysqlCapQueryAttributes)
+	if (uint32(capHigh)<<16|uint32(capLow))&stripMask == 0 {
+		return greeting
+	}
+	out := slices.Clone(greeting)
+	capFull := (uint32(capHigh)<<16 | uint32(capLow)) &^ stripMask
 	binary.LittleEndian.PutUint16(out[pos:pos+2], uint16(capFull&0xffff))
 	binary.LittleEndian.PutUint16(out[pos+5:pos+7], uint16(capFull>>16))
 	return out
@@ -378,9 +390,13 @@ func stripMySQLClientHandshakeCapabilities(payload []byte) []byte {
 	if len(payload) < 4 {
 		return payload
 	}
+	flags := binary.LittleEndian.Uint32(payload[0:4])
+	stripMask := uint32(mysqlCapSSL | mysqlCapCompress | mysqlCapDeprecateEOF | mysqlCapZstdCompression | mysqlCapQueryAttributes)
+	if flags&stripMask == 0 {
+		return payload
+	}
 	out := slices.Clone(payload)
-	flags := binary.LittleEndian.Uint32(out[0:4])
-	flags &^= (mysqlCapSSL | mysqlCapCompress | mysqlCapDeprecateEOF | mysqlCapZstdCompression | mysqlCapQueryAttributes)
+	flags &= ^stripMask
 	binary.LittleEndian.PutUint32(out[0:4], flags)
 	return out
 }
@@ -438,7 +454,7 @@ func (h *MySQLProtocolHandler) serveCommandLoop(ctx context.Context, oc Outgoing
 		if oc.BufReader.Buffered() == 0 {
 			rawStart = max(prevOffset, rawConsumedBytes(oc.ClientConn, oc.BufReader))
 		}
-		payload, _, rawPkt, err := readMySQLWirePacket(oc.BufReader)
+		payload, _, rawPkt, err := readMySQLWirePacketInto(oc.BufReader, &state.clientPktBuf)
 		if err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
 				return nil
@@ -538,7 +554,7 @@ func (h *MySQLProtocolHandler) relaySinglePacketCommand(oc OutgoingConnectionCon
 		state.upConn = nil
 		return err
 	}
-	_, _, respRaw, err := readMySQLWirePacket(state.upConn)
+	_, _, respRaw, err := readMySQLWirePacketInto(state.upConn, &state.upPktBuf)
 	if err != nil {
 		_ = state.upConn.Close()
 		state.upConn = nil
@@ -643,13 +659,14 @@ func (h *MySQLProtocolHandler) handleStmtPrepare(
 		return h.replySyntheticStmtPrepare(oc, state, sqlText)
 	}
 
-	firstPayload, _, firstRaw, err := readMySQLWirePacket(upConn)
+	firstPayload, _, firstRaw, err := readMySQLWirePacketInto(upConn, &state.upPktBuf)
 	if err != nil {
 		_ = upConn.Close()
 		state.upConn = nil
 		return err
 	}
-	var wireResp bytes.Buffer
+	wireResp := &state.responseBuf
+	wireResp.Reset()
 	wireResp.Write(firstRaw)
 
 	if len(firstPayload) == 0 || firstPayload[0] == 0xff {
@@ -667,14 +684,14 @@ func (h *MySQLProtocolHandler) handleStmtPrepare(
 
 	if numParams > 0 {
 		for range numParams {
-			_, _, pRaw, rErr := readMySQLWirePacket(upConn)
+			_, _, pRaw, rErr := readMySQLWirePacketInto(upConn, &state.upPktBuf)
 			if rErr != nil {
 				return rErr
 			}
 			wireResp.Write(pRaw)
 		}
 		if !state.deprecateEOF {
-			_, _, eofRaw, rErr := readMySQLWirePacket(upConn)
+			_, _, eofRaw, rErr := readMySQLWirePacketInto(upConn, &state.upPktBuf)
 			if rErr != nil {
 				return rErr
 			}
@@ -686,7 +703,7 @@ func (h *MySQLProtocolHandler) handleStmtPrepare(
 	if numCols > 0 {
 		cols = make([]DatabaseColumn, 0, numCols)
 		for range numCols {
-			cPayload, _, cRaw, rErr := readMySQLWirePacket(upConn)
+			cPayload, _, cRaw, rErr := readMySQLWirePacketInto(upConn, &state.upPktBuf)
 			if rErr != nil {
 				return rErr
 			}
@@ -696,7 +713,7 @@ func (h *MySQLProtocolHandler) handleStmtPrepare(
 			}
 		}
 		if !state.deprecateEOF {
-			_, _, eofRaw, rErr := readMySQLWirePacket(upConn)
+			_, _, eofRaw, rErr := readMySQLWirePacketInto(upConn, &state.upPktBuf)
 			if rErr != nil {
 				return rErr
 			}
@@ -705,14 +722,14 @@ func (h *MySQLProtocolHandler) handleStmtPrepare(
 	}
 
 	if len(cols) > 0 {
-		h.metadataCache.Add(NormalizeSQL(sqlText), slices.Clone(cols))
+		h.metadataCache.Add(normalizeSQLCached(sqlText), slices.Clone(cols))
 	}
-	state.preparedStmts[stmtID] = &mysqlPreparedStmt{
+	state.setPreparedStatement(stmtID, &mysqlPreparedStmt{
 		id:        stmtID,
 		sql:       sqlText,
 		numParams: numParams,
 		columns:   cols,
-	}
+	})
 
 	_, err = oc.ClientConn.Write(wireResp.Bytes())
 	return err
@@ -727,15 +744,15 @@ func (h *MySQLProtocolHandler) replySyntheticStmtPrepare(
 	state.nextSyntheticStmtID++
 	numParams := countMySQLPlaceholders(sqlText)
 	var cols []DatabaseColumn
-	if cached, ok := h.metadataCache.Get(NormalizeSQL(sqlText)); ok {
+	if cached, ok := h.metadataCache.Get(normalizeSQLCached(sqlText)); ok {
 		cols = slices.Clone(cached)
 	}
-	state.preparedStmts[stmtID] = &mysqlPreparedStmt{
+	state.setPreparedStatement(stmtID, &mysqlPreparedStmt{
 		id:        stmtID,
 		sql:       sqlText,
 		numParams: numParams,
 		columns:   cols,
-	}
+	})
 	_, err := oc.ClientConn.Write(encodeMySQLStmtPrepareOK(stmtID, numParams, state.dbName, state.deprecateEOF))
 	return err
 }
@@ -773,7 +790,7 @@ func (h *MySQLProtocolHandler) handleStmtExecute(
 		if st != nil && res != nil {
 			if len(res.Columns) > 0 {
 				st.columns = slices.Clone(res.Columns)
-				h.metadataCache.Add(NormalizeSQL(st.sql), slices.Clone(res.Columns))
+				h.metadataCache.Add(normalizeSQLCached(st.sql), slices.Clone(res.Columns))
 			}
 			if traceID == ([16]byte{}) {
 				traceID = h.resolvePostForwardTrace(ctx, oc.SockCookie, rawStart, rawEnd)
@@ -867,7 +884,7 @@ func (h *MySQLProtocolHandler) forwardQueryLive(
 		state.upConn = nil
 		return nil, nil, err
 	}
-	wireResp, err := readMySQLCommandResponse(upConn, state.deprecateEOF)
+	wireResp, err := readMySQLCommandResponse(upConn, state.deprecateEOF, &state.upPktBuf, &state.responseBuf)
 	if err != nil {
 		_ = upConn.Close()
 		state.upConn = nil
@@ -876,12 +893,16 @@ func (h *MySQLProtocolHandler) forwardQueryLive(
 	return wireResp, ParseMySQLWireResponse(wireResp), nil
 }
 
-func readMySQLCommandResponse(r io.Reader, deprecateEOF bool) ([]byte, error) {
-	firstPayload, _, firstRaw, err := readMySQLWirePacket(r)
+func readMySQLCommandResponse(r io.Reader, deprecateEOF bool, pktBuf *[]byte, out *bytes.Buffer) ([]byte, error) {
+	firstPayload, _, firstRaw, err := readMySQLWirePacketInto(r, pktBuf)
 	if err != nil {
 		return nil, err
 	}
-	var out bytes.Buffer
+	if out == nil {
+		out = &bytes.Buffer{}
+	} else {
+		out.Reset()
+	}
 	out.Write(firstRaw)
 	if len(firstPayload) == 0 || firstPayload[0] == 0x00 || firstPayload[0] == 0xff {
 		return out.Bytes(), nil
@@ -893,14 +914,14 @@ func readMySQLCommandResponse(r io.Reader, deprecateEOF bool) ([]byte, error) {
 	}
 	colCount := int(colCountU64)
 	for range colCount {
-		_, _, colRaw, rErr := readMySQLWirePacket(r)
+		_, _, colRaw, rErr := readMySQLWirePacketInto(r, pktBuf)
 		if rErr != nil {
 			return nil, rErr
 		}
 		out.Write(colRaw)
 	}
 	if !deprecateEOF {
-		eofPayload, _, eofRaw, rErr := readMySQLWirePacket(r)
+		eofPayload, _, eofRaw, rErr := readMySQLWirePacketInto(r, pktBuf)
 		if rErr != nil {
 			return nil, rErr
 		}
@@ -910,7 +931,7 @@ func readMySQLCommandResponse(r io.Reader, deprecateEOF bool) ([]byte, error) {
 		}
 	}
 	for {
-		rowPayload, _, rowRaw, rErr := readMySQLWirePacket(r)
+		rowPayload, _, rowRaw, rErr := readMySQLWirePacketInto(r, pktBuf)
 		if rErr != nil {
 			return nil, rErr
 		}
@@ -1075,7 +1096,7 @@ func (h *MySQLProtocolHandler) dialUpstream(ctx context.Context, origDst netip.A
 		return nil, errors.New("missing original destination for mysql upstream")
 	}
 	h.stats.UpstreamDials.Add(1)
-	return h.dialContext(ctx, "tcp", origDst.String())
+	return h.dialContext(ctx, upstreamDialNetwork(origDst.Addr()), origDst.String())
 }
 
 func (h *MySQLProtocolHandler) resolveSocketSession(
@@ -1139,6 +1160,10 @@ func (h *MySQLProtocolHandler) resolvePostForwardTrace(
 }
 
 func readMySQLWirePacket(r io.Reader) ([]byte, uint8, []byte, error) {
+	return readMySQLWirePacketInto(r, nil)
+}
+
+func readMySQLWirePacketInto(r io.Reader, scratch *[]byte) ([]byte, uint8, []byte, error) {
 	var hdr [4]byte
 	if _, err := io.ReadFull(r, hdr[:]); err != nil {
 		return nil, 0, nil, err
@@ -1148,7 +1173,18 @@ func readMySQLWirePacket(r io.Reader) ([]byte, uint8, []byte, error) {
 	if pktLen < 0 || pktLen > maxMySQLPacketBytes {
 		return nil, 0, nil, fmt.Errorf("invalid mysql packet length %d", pktLen)
 	}
-	raw := make([]byte, 4+pktLen)
+	total := 4 + pktLen
+	var raw []byte
+	if scratch != nil && pktLen < 0xffffff {
+		if cap(*scratch) < total {
+			*scratch = make([]byte, total)
+		} else {
+			*scratch = (*scratch)[:total]
+		}
+		raw = *scratch
+	} else {
+		raw = make([]byte, total)
+	}
 	copy(raw[:4], hdr[:])
 	if pktLen > 0 {
 		if _, err := io.ReadFull(r, raw[4:]); err != nil {

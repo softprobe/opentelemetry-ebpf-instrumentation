@@ -4,7 +4,6 @@
 package softprobe // import "go.opentelemetry.io/obi/pkg/softprobe"
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -859,7 +858,16 @@ func (r *Runtime) handleEgressConn(ctx context.Context, rawConn net.Conn) {
 	}
 
 	cc := NewCountingConn(rawConn)
-	br := bufio.NewReaderSize(cc, defaultProxyBufSize)
+	br := acquireProxyReader(cc, origPort)
+	discardReader := false
+	defer func() {
+		if discardReader {
+			// An upstream transport goroutine may still be reading this
+			// bufio.Reader; abandon it instead of mutating or pooling it.
+			return
+		}
+		releaseProxyReader(br)
+	}()
 
 	var peek []byte
 	if !serverFirst {
@@ -873,16 +881,18 @@ func (r *Runtime) handleEgressConn(ctx context.Context, rawConn net.Conn) {
 	}
 
 	oc := OutgoingConnectionContext{
-		ClientConn: cc,
-		BufReader:  br,
-		SockCookie: target.SockCookie,
-		OrigDst:    target.AddrPort,
-		CallerPID:  target.PID,
+		ClientConn:       cc,
+		BufReader:        br,
+		SockCookie:       target.SockCookie,
+		OrigDst:          target.AddrPort,
+		CallerPID:        target.PID,
+		discardBufReader: &discardReader,
 	}
 
 	for _, handler := range handlers {
 		if handler.CanHandle(peek, origPort) {
 			if err := r.invokeEgressHandler(handler, ctx, oc); err != nil {
+				discardReader = true
 				r.log.Debug("egress protocol handler finished with error", "handler", handler.Name(), "orig_dst", target.AddrPort, "error", err)
 			}
 			return

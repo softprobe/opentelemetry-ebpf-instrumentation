@@ -83,6 +83,17 @@ type OutgoingConnectionContext struct {
 	SockCookie uint64
 	OrigDst    netip.AddrPort
 	CallerPID  uint32
+
+	discardBufReader *bool
+}
+
+// markBufReaderUnsafe prevents the egress connection's pooled bufio.Reader from
+// being reused after the handler returns. Used when an upstream transport
+// goroutine may still be reading the request body after an early response.
+func (oc *OutgoingConnectionContext) markBufReaderUnsafe() {
+	if oc.discardBufReader != nil {
+		*oc.discardBufReader = true
+	}
 }
 
 type OutgoingProtocolHandler interface {
@@ -493,6 +504,7 @@ func (h *HTTPProtocolHandler) serveHTTP1Loop(
 		if !h.hasActiveReplaySessions() {
 			stream, fwdErr := h.forwardLiveRequestStreaming(ctx, req, oc.OrigDst, isTLS, sni)
 			if fwdErr != nil {
+				oc.markBufReaderUnsafe()
 				if req.Body != nil {
 					_ = req.Body.Close()
 				}
@@ -518,6 +530,7 @@ func (h *HTTPProtocolHandler) serveHTTP1Loop(
 			prevRawOffset = rawEnd
 			h.recordStreamedLiveExchange(ctx, req, oc, rawStart, rawEnd, stream.reqCapture.Bytes(), resp, stream.respCapture.Bytes())
 			if incompleteRequest {
+				oc.markBufReaderUnsafe()
 				if writeErr == nil {
 					closeWriteAndWait(rwConn)
 				}
@@ -545,7 +558,7 @@ func (h *HTTPProtocolHandler) serveHTTP1Loop(
 			return err
 		}
 		normalizeHTTP1WireResponse(req, resp)
-		writeErr := resp.Write(rwConn)
+		writeErr := writeHTTP1Response(rwConn, resp, nil, 0)
 		if resp.Body != nil {
 			_ = resp.Body.Close()
 		}
@@ -625,7 +638,9 @@ func (h *HTTPProtocolHandler) serveHTTP2Connection(
 		w.WriteHeader(resp.StatusCode)
 		var copyErr error
 		if resp.Body != nil {
-			_, copyErr = io.Copy(w, resp.Body)
+			buf := acquireCopyBuffer()
+			defer releaseCopyBuffer(buf)
+			_, copyErr = io.CopyBuffer(w, resp.Body, buf)
 		}
 		if respCapture != nil && copyErr == nil {
 			h.recordStreamedLiveExchange(req.Context(), req, oc, rawStart, rawEnd, reqBody, resp, respCapture.Bytes())

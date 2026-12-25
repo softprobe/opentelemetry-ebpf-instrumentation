@@ -226,22 +226,18 @@ func closeWriteHalf(conn net.Conn) {
 func spliceConnections(clientConn net.Conn, clientReader io.Reader, upstreamConn net.Conn, onPanic func(string)) {
 	log := slog.With("component", "softprobe.splice")
 	done := make(chan struct{}, 2)
-	go func() {
+	copyOneWay := func(dst net.Conn, src io.Reader, component string) {
+		buf := acquireCopyBuffer()
+		defer releaseCopyBuffer(buf)
 		defer func() {
-			closeWriteHalf(upstreamConn)
+			closeWriteHalf(dst)
 			done <- struct{}{}
 		}()
-		defer recoverPanic(log, "splice-client-to-upstream", onPanic)
-		_, _ = io.Copy(upstreamConn, clientReader)
-	}()
-	go func() {
-		defer func() {
-			closeWriteHalf(clientConn)
-			done <- struct{}{}
-		}()
-		defer recoverPanic(log, "splice-upstream-to-client", onPanic)
-		_, _ = io.Copy(clientConn, upstreamConn)
-	}()
+		defer recoverPanic(log, component, onPanic)
+		_, _ = io.CopyBuffer(dst, src, buf)
+	}
+	go copyOneWay(upstreamConn, clientReader, "splice-client-to-upstream")
+	go copyOneWay(clientConn, upstreamConn, "splice-upstream-to-client")
 	<-done
 	<-done
 }
