@@ -96,6 +96,21 @@ func TestApplySoftprobeRuntimeDefaultsPreservesExplicitBufferSizes(t *testing.T)
 	assert.False(t, cfg.EBPF.LogEnricher.Enabled())
 }
 
+func TestApplySoftprobeRuntimeDefaultsClampsRecordRate(t *testing.T) {
+	cfg := DefaultConfig
+	cfg.Softprobe = softprobe.Config{
+		Enabled:    true,
+		AppID:      "travel-ota",
+		RecordRate: 1.5,
+	}
+
+	cfg.ApplySoftprobeRuntimeDefaults()
+
+	assert.Equal(t, 1.0, cfg.Softprobe.RecordRate)
+	assert.Equal(t, softprobe.DefaultPreflightMode, cfg.Softprobe.PreflightMode)
+	assert.Equal(t, softprobe.DefaultPanicFuseConfig(), cfg.Softprobe.PanicFuse)
+}
+
 func TestApplySoftprobeRuntimeDefaultsWiresIngestionKeyHeaders(t *testing.T) {
 	t.Setenv(softprobe.EnvIngestionKey, "spk_live_workspace_key")
 	cfg := DefaultConfig

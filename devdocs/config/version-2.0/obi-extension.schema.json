@@ -2772,6 +2772,40 @@
               "description": "Optional persistent CA private key PEM path used for TLS interception; must be paired with ca_cert_file."
             }
           }
+        },
+        "preflight_mode": {
+          "type": "string",
+          "enum": ["warn", "strict"],
+          "default": "warn",
+          "description": "Preflight enforcement mode. warn only blocks on hard failures (kernel/BTF, architecture, cgroup v2); strict also blocks on capability failures."
+        },
+        "panic_fuse": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Panic fuse thresholds and optional controlled half-open recovery.",
+          "properties": {
+            "threshold": {
+              "type": "integer",
+              "minimum": 1,
+              "default": 5,
+              "description": "Number of panics within window that open the panic fuse."
+            },
+            "window": {
+              "type": "string",
+              "default": "10s",
+              "description": "Panic counting window."
+            },
+            "cooldown": {
+              "type": "string",
+              "default": "0s",
+              "description": "Cooldown before a half-open recovery probe. 0s keeps the fuse permanently latched until restart."
+            },
+            "probe_window": {
+              "type": "string",
+              "default": "30s",
+              "description": "Stable window required after a half-open probe before closing the fuse."
+            }
+          }
         }
       }
     }

@@ -765,3 +765,9 @@ extensions:
         passthrough_hosts: []
         ca_cert_file: ""
         ca_key_file: ""
+      preflight_mode: warn
+      panic_fuse:
+        threshold: 5
+        window: 10s
+        cooldown: 0s
+        probe_window: 30s

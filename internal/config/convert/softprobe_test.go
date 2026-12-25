@@ -37,6 +37,8 @@ func TestSoftprobeV2DefaultsAndRoundTrip(t *testing.T) {
 	require.Nil(t, cfg.Softprobe.ExcludedPorts)
 	require.Equal(t, softprobe.DefaultHTTPStreamIdleTimeout, cfg.Softprobe.HTTPStreamIdleTimeout)
 	require.Equal(t, softprobe.DefaultTLSInterceptConfig(), cfg.Softprobe.TLSIntercept)
+	require.Equal(t, softprobe.DefaultPreflightMode, cfg.Softprobe.PreflightMode)
+	require.Equal(t, softprobe.DefaultPanicFuseConfig(), cfg.Softprobe.PanicFuse)
 
 	cfg.Softprobe.VectorLogsURL = "http://vector:8686/logs"
 	cfg.Softprobe.IngestionKey = "spk_test_roundtrip_123"
@@ -61,6 +63,13 @@ func TestSoftprobeV2DefaultsAndRoundTrip(t *testing.T) {
 		CACertFile:       "/etc/softprobe/ca.pem",
 		CAKeyFile:        "/etc/softprobe/ca-key.pem",
 	}
+	cfg.Softprobe.PreflightMode = softprobe.PreflightModeStrict
+	cfg.Softprobe.PanicFuse = softprobe.PanicFuseConfig{
+		Threshold:   3,
+		Window:      5 * time.Second,
+		Cooldown:    2 * time.Minute,
+		ProbeWindow: 15 * time.Second,
+	}
 
 	_, exported := RuntimeToV2(cfg)
 	require.NotNil(t, exported.Softprobe)
@@ -72,9 +81,23 @@ func TestSoftprobeV2DefaultsAndRoundTrip(t *testing.T) {
 	require.Equal(t, softprobe.TLSInterceptModeAll, exported.Softprobe.TLSIntercept.Mode)
 	require.Equal(t, []int{443, 8443}, exported.Softprobe.TLSIntercept.Ports)
 	require.Equal(t, []string{"pay.example.com"}, exported.Softprobe.TLSIntercept.PassthroughHosts)
+	require.Equal(t, softprobe.PreflightModeStrict, exported.Softprobe.PreflightMode)
+	require.NotNil(t, exported.Softprobe.PanicFuse)
+	require.Equal(t, 3, exported.Softprobe.PanicFuse.Threshold)
+	require.Equal(t, schema.Duration(5*time.Second), exported.Softprobe.PanicFuse.Window)
+	require.Equal(t, schema.Duration(2*time.Minute), exported.Softprobe.PanicFuse.Cooldown)
+	require.Equal(t, schema.Duration(15*time.Second), exported.Softprobe.PanicFuse.ProbeWindow)
 	roundTrip, err := V2ToRuntime(exported)
 	require.NoError(t, err)
 	require.Equal(t, cfg.Softprobe, roundTrip.Softprobe)
+}
+
+func TestSoftprobeV2RecordRateClamp(t *testing.T) {
+	_, ext, err := schema.ParseStandaloneYAML([]byte(softprobeYAML("      enabled: true\n      record_rate: 1.5\n")))
+	require.NoError(t, err)
+	cfg, err := V2ToRuntime(ext)
+	require.NoError(t, err)
+	require.Equal(t, 1.0, cfg.Softprobe.RecordRate)
 }
 
 func TestSoftprobeV2DefaultOmittedOnExport(t *testing.T) {
@@ -108,6 +131,10 @@ func TestSoftprobeV2Validation(t *testing.T) {
 		"tls_intercept: {ports: [0]}",
 		"tls_intercept: {hosts: [\"*.bad*host\"]}",
 		"tls_intercept: {ca_cert_file: /tmp/ca.pem}",
+		"preflight_mode: off",
+		"panic_fuse: {threshold: -1, window: 10s, probe_window: 30s}",
+		"panic_fuse: {threshold: 5, window: -1s, probe_window: 30s}",
+		"panic_fuse: {threshold: 5, window: 10s, cooldown: -1s, probe_window: 30s}",
 	} {
 		t.Run(field, func(t *testing.T) {
 			body := "      enabled: true\n      " + field + "\n"

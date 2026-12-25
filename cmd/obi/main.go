@@ -120,7 +120,6 @@ func main() {
 	if *outputDir != "" {
 		config.Softprobe.OutputDir = *outputDir
 	}
-	config.ApplySoftprobeRuntimeDefaults()
 	if err := lvl.UnmarshalText([]byte(config.LogLevel)); err != nil {
 		slog.Error("unknown log level specified, choices are [DEBUG, INFO, WARN, ERROR]", "error", err)
 		os.Exit(-1)
@@ -142,6 +141,7 @@ func main() {
 	}
 	slog.SetDefault(slog.New(logHandler))
 	klogbridge.Install()
+	config.ApplySoftprobeRuntimeDefaults()
 
 	slog.Info("OpenTelemetry eBPF Instrumentation", "Version", buildinfo.Version, "Revision", buildinfo.Revision, "OpenTelemetry SDK Version", otelsdk.Version())
 	slog.Info("configuration loaded", "version", configVersion)
@@ -223,16 +223,18 @@ func withRecordTimer(parent context.Context, d time.Duration) (context.Context, 
 }
 
 func softprobePreflightFailed(config *obi.Config) bool {
-	blocking := false
-	for _, diag := range obi.CheckSoftprobePreflight(config) {
+	diagnostics := obi.CheckSoftprobePreflight(config)
+	for _, diag := range diagnostics {
 		attrs := []any{"check", diag.Check, "status", diag.Status, "message", diag.Message}
 		if diag.Hint != "" {
 			attrs = append(attrs, "hint", diag.Hint)
 		}
 		switch diag.Status {
 		case obi.SoftprobeDiagnosticError:
-			if diag.Blocking {
-				blocking = true
+			if diag.Blocking && !obi.SoftprobePreflightDiagnosticBlocks(config, diag) {
+				attrs = append(attrs, "preflight_mode", config.Softprobe.PreflightMode)
+				slog.Warn("softprobe preflight check failed; continuing in warn mode", attrs...)
+				continue
 			}
 			slog.Error("softprobe preflight check failed", attrs...)
 		case obi.SoftprobeDiagnosticWarning:
@@ -241,14 +243,16 @@ func softprobePreflightFailed(config *obi.Config) bool {
 			slog.Debug("softprobe preflight check passed", attrs...)
 		}
 	}
-	if !blocking {
+	disable, fatal := obi.SoftprobePreflightDecision(config, diagnostics)
+	if !disable && !fatal {
 		return false
 	}
-	if config.EnforceSysCaps {
+	if fatal {
 		slog.Error("can't start OpenTelemetry eBPF Instrumentation", "error", "softprobe preflight failed")
 		return true
 	}
-	slog.Warn("softprobe preflight failed; disabling softprobe data plane and continuing in fail-open mode")
+	slog.Warn("softprobe preflight failed; disabling softprobe data plane and continuing in fail-open mode",
+		"preflight_mode", config.Softprobe.PreflightMode)
 	config.Softprobe.Enabled = false
 	return false
 }

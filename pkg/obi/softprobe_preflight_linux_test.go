@@ -78,6 +78,7 @@ func TestSoftprobePreflightBlockingFailures(t *testing.T) {
 		diag := findDiagnostic(CheckSoftprobePreflight(&DefaultConfig), "kernel_btf")
 		assert.Equal(t, SoftprobeDiagnosticError, diag.Status)
 		assert.True(t, diag.Blocking)
+		assert.True(t, diag.HardBlocking)
 	})
 
 	t.Run("arch", func(t *testing.T) {
@@ -85,6 +86,7 @@ func TestSoftprobePreflightBlockingFailures(t *testing.T) {
 		diag := findDiagnostic(CheckSoftprobePreflight(&DefaultConfig), "architecture")
 		assert.Equal(t, SoftprobeDiagnosticError, diag.Status)
 		assert.True(t, diag.Blocking)
+		assert.True(t, diag.HardBlocking)
 	})
 
 	t.Run("configured cgroup path", func(t *testing.T) {
@@ -94,6 +96,7 @@ func TestSoftprobePreflightBlockingFailures(t *testing.T) {
 		diag := findDiagnostic(CheckSoftprobePreflight(&cfg), "cgroup_v2")
 		assert.Equal(t, SoftprobeDiagnosticError, diag.Status)
 		assert.True(t, diag.Blocking)
+		assert.True(t, diag.HardBlocking)
 	})
 
 	t.Run("missing cgroup v2", func(t *testing.T) {
@@ -101,6 +104,7 @@ func TestSoftprobePreflightBlockingFailures(t *testing.T) {
 		diag := findDiagnostic(CheckSoftprobePreflight(&DefaultConfig), "cgroup_v2")
 		assert.Equal(t, SoftprobeDiagnosticError, diag.Status)
 		assert.True(t, diag.Blocking)
+		assert.True(t, diag.HardBlocking)
 	})
 
 	t.Run("capabilities", func(t *testing.T) {
@@ -109,6 +113,7 @@ func TestSoftprobePreflightBlockingFailures(t *testing.T) {
 		diag := findDiagnostic(CheckSoftprobePreflight(&DefaultConfig), "capabilities")
 		assert.Equal(t, SoftprobeDiagnosticError, diag.Status)
 		assert.True(t, diag.Blocking)
+		assert.False(t, diag.HardBlocking)
 		assert.Contains(t, diag.Message, "CAP_SYS_PTRACE")
 	})
 
@@ -117,6 +122,7 @@ func TestSoftprobePreflightBlockingFailures(t *testing.T) {
 		diag := findDiagnostic(CheckSoftprobePreflight(&DefaultConfig), "capabilities")
 		assert.Equal(t, SoftprobeDiagnosticError, diag.Status)
 		assert.True(t, diag.Blocking)
+		assert.False(t, diag.HardBlocking)
 	})
 }
 
@@ -126,4 +132,59 @@ func TestSoftprobePreflightProcVisibilityWarning(t *testing.T) {
 	assert.Equal(t, SoftprobeDiagnosticWarning, diag.Status)
 	assert.False(t, diag.Blocking)
 	require.NotEmpty(t, diag.Hint)
+}
+
+func TestSoftprobePreflightDecisionModes(t *testing.T) {
+	t.Run("warn mode keeps soft capability failures non-blocking", func(t *testing.T) {
+		empty := helpers.OSCapabilities{}
+		withSoftprobePreflightTestEnv(t, nil, &empty, nil, "/sys/fs/cgroup", "amd64", nil)
+		cfg := DefaultConfig
+		cfg.Softprobe.PreflightMode = ""
+		diags := CheckSoftprobePreflight(&cfg)
+		disable, fatal := SoftprobePreflightDecision(&cfg, diags)
+		assert.False(t, disable)
+		assert.False(t, fatal)
+	})
+	t.Run("warn mode ignores capability query error", func(t *testing.T) {
+		withSoftprobePreflightTestEnv(t, nil, nil, errors.New("capget failed"), "/sys/fs/cgroup", "amd64", nil)
+		cfg := DefaultConfig
+		cfg.Softprobe.PreflightMode = "warn"
+		disable, fatal := SoftprobePreflightDecision(&cfg, CheckSoftprobePreflight(&cfg))
+		assert.False(t, disable)
+		assert.False(t, fatal)
+	})
+	t.Run("strict mode blocks soft capability failures", func(t *testing.T) {
+		empty := helpers.OSCapabilities{}
+		withSoftprobePreflightTestEnv(t, nil, &empty, nil, "/sys/fs/cgroup", "amd64", nil)
+		cfg := DefaultConfig
+		cfg.Softprobe.PreflightMode = "strict"
+		disable, fatal := SoftprobePreflightDecision(&cfg, CheckSoftprobePreflight(&cfg))
+		assert.True(t, disable)
+		assert.False(t, fatal)
+
+		cfg.EnforceSysCaps = true
+		disable, fatal = SoftprobePreflightDecision(&cfg, CheckSoftprobePreflight(&cfg))
+		assert.False(t, disable)
+		assert.True(t, fatal)
+	})
+	t.Run("warn mode blocks hard kernel and cgroup failures", func(t *testing.T) {
+		withSoftprobePreflightTestEnv(t, errors.New("no btf"), fullCapabilities(), nil, "/sys/fs/cgroup", "amd64", nil)
+		cfg := DefaultConfig
+		disable, fatal := SoftprobePreflightDecision(&cfg, CheckSoftprobePreflight(&cfg))
+		assert.True(t, disable)
+		assert.False(t, fatal)
+
+		cfg.EnforceSysCaps = true
+		disable, fatal = SoftprobePreflightDecision(&cfg, CheckSoftprobePreflight(&cfg))
+		assert.False(t, disable)
+		assert.True(t, fatal)
+	})
+	t.Run("proc visibility warning never blocks", func(t *testing.T) {
+		withSoftprobePreflightTestEnv(t, nil, fullCapabilities(), nil, "/sys/fs/cgroup", "amd64", errors.New("denied"))
+		cfg := DefaultConfig
+		cfg.Softprobe.PreflightMode = "strict"
+		disable, fatal := SoftprobePreflightDecision(&cfg, CheckSoftprobePreflight(&cfg))
+		assert.False(t, disable)
+		assert.False(t, fatal)
+	})
 }

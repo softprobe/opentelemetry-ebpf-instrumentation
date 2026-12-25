@@ -4,6 +4,7 @@
 package obi // import "go.opentelemetry.io/obi/pkg/obi"
 
 import (
+	"log/slog"
 	"slices"
 	"strings"
 	"time"
@@ -25,6 +26,11 @@ func (c *Config) ApplySoftprobeRuntimeDefaults() {
 		return
 	}
 
+	if softprobe.RecordRateExceedsOne(c.Softprobe.RecordRate) {
+		slog.Warn("softprobe record_rate clamped to 1.0",
+			"configured", c.Softprobe.RecordRate,
+			"effective", softprobe.DefaultRecordRate)
+	}
 	c.Softprobe = c.Softprobe.WithDefaults()
 	if c.ShutdownTimeout < c.Softprobe.EffectiveFlushTimeout() {
 		c.ShutdownTimeout = c.Softprobe.EffectiveFlushTimeout()

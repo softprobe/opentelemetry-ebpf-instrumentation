@@ -33,7 +33,43 @@ const (
 	DefaultHTTPStreamIdleTimeout = 60 * time.Second
 	DefaultTLSInterceptMode      = "allowlist"
 	DefaultTLSInterceptPort      = 443
+	PreflightModeWarn            = "warn"
+	PreflightModeStrict          = "strict"
+	DefaultPreflightMode         = PreflightModeWarn
+	DefaultPanicFuseThreshold    = 5
+	DefaultPanicFuseWindow       = 10 * time.Second
+	DefaultPanicFuseCooldown     = time.Duration(0)
+	DefaultPanicFuseProbeWindow  = 30 * time.Second
 )
+
+type PanicFuseConfig struct {
+	Threshold   int
+	Window      time.Duration
+	Cooldown    time.Duration
+	ProbeWindow time.Duration
+}
+
+func DefaultPanicFuseConfig() PanicFuseConfig {
+	return PanicFuseConfig{
+		Threshold:   DefaultPanicFuseThreshold,
+		Window:      DefaultPanicFuseWindow,
+		Cooldown:    DefaultPanicFuseCooldown,
+		ProbeWindow: DefaultPanicFuseProbeWindow,
+	}
+}
+
+func (c PanicFuseConfig) withDefaults() PanicFuseConfig {
+	if c.Threshold == 0 {
+		c.Threshold = DefaultPanicFuseThreshold
+	}
+	if c.Window == 0 {
+		c.Window = DefaultPanicFuseWindow
+	}
+	if c.ProbeWindow == 0 {
+		c.ProbeWindow = DefaultPanicFuseProbeWindow
+	}
+	return c
+}
 
 type TLSInterceptConfig struct {
 	Mode             string
@@ -71,6 +107,12 @@ type Config struct {
 	ExcludedPorts         []int
 	HTTPStreamIdleTimeout time.Duration
 	TLSIntercept          TLSInterceptConfig
+	PreflightMode         string
+	PanicFuse             PanicFuseConfig
+}
+
+func RecordRateExceedsOne(rate float64) bool {
+	return !math.IsNaN(rate) && !math.IsInf(rate, 0) && rate > 1
 }
 
 func DefaultConfig() Config {
@@ -83,10 +125,15 @@ func DefaultConfig() Config {
 		UnknownProtocolPolicy: DefaultUnknownProtocolPolicy,
 		HTTPStreamIdleTimeout: DefaultHTTPStreamIdleTimeout,
 		TLSIntercept:          DefaultTLSInterceptConfig(),
+		PreflightMode:         DefaultPreflightMode,
+		PanicFuse:             DefaultPanicFuseConfig(),
 	}
 }
 
 func (c Config) WithDefaults() Config {
+	if RecordRateExceedsOne(c.RecordRate) {
+		c.RecordRate = DefaultRecordRate
+	}
 	if c.MaxBodyBytes == 0 {
 		c.MaxBodyBytes = DefaultMaxBodyBytes
 	}
@@ -110,6 +157,11 @@ func (c Config) WithDefaults() Config {
 		c.HTTPStreamIdleTimeout = DefaultHTTPStreamIdleTimeout
 	}
 	c.TLSIntercept = c.TLSIntercept.withDefaults()
+	c.PreflightMode = strings.ToLower(strings.TrimSpace(c.PreflightMode))
+	if c.PreflightMode == "" {
+		c.PreflightMode = DefaultPreflightMode
+	}
+	c.PanicFuse = c.PanicFuse.withDefaults()
 	if strings.TrimSpace(c.IngestionKey) == "" {
 		c.IngestionKey = strings.TrimSpace(os.Getenv(EnvIngestionKey))
 	} else {
@@ -176,8 +228,8 @@ func (c Config) Validate() error {
 	if !c.Enabled {
 		return nil
 	}
-	if math.IsNaN(c.RecordRate) || math.IsInf(c.RecordRate, 0) || c.RecordRate < 0 || c.RecordRate > 1 {
-		return fmt.Errorf("softprobe record_rate must be a finite number between 0 and 1, got %v", c.RecordRate)
+	if math.IsNaN(c.RecordRate) || math.IsInf(c.RecordRate, 0) || c.RecordRate < 0 {
+		return fmt.Errorf("softprobe record_rate must be a finite number greater than or equal to 0, got %v", c.RecordRate)
 	}
 	if c.MaxBodyBytes <= 0 {
 		return fmt.Errorf("softprobe max_body_bytes must be positive, got %d", c.MaxBodyBytes)
@@ -217,6 +269,30 @@ func (c Config) Validate() error {
 	}
 	if err := validateTLSIntercept(c.TLSIntercept.withDefaults()); err != nil {
 		return err
+	}
+	switch c.PreflightMode {
+	case "", PreflightModeWarn, PreflightModeStrict:
+	default:
+		return fmt.Errorf("softprobe preflight_mode must be %q or %q, got %q", PreflightModeWarn, PreflightModeStrict, c.PreflightMode)
+	}
+	if err := validatePanicFuse(c.PanicFuse.withDefaults()); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validatePanicFuse(cfg PanicFuseConfig) error {
+	if cfg.Threshold < 1 {
+		return fmt.Errorf("softprobe panic_fuse.threshold must be at least 1, got %d", cfg.Threshold)
+	}
+	if cfg.Window <= 0 {
+		return fmt.Errorf("softprobe panic_fuse.window must be positive, got %s", cfg.Window)
+	}
+	if cfg.Cooldown < 0 {
+		return fmt.Errorf("softprobe panic_fuse.cooldown must not be negative, got %s", cfg.Cooldown)
+	}
+	if cfg.ProbeWindow <= 0 {
+		return fmt.Errorf("softprobe panic_fuse.probe_window must be positive, got %s", cfg.ProbeWindow)
 	}
 	return nil
 }

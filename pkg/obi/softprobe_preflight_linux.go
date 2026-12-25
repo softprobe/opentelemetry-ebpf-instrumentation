@@ -67,11 +67,12 @@ func CheckSoftprobePreflight(cfg *Config) []SoftprobeDiagnostic {
 func checkSoftprobeKernel() SoftprobeDiagnostic {
 	if err := spKernelCheck(); err != nil {
 		return SoftprobeDiagnostic{
-			Check:    "kernel_btf",
-			Status:   SoftprobeDiagnosticError,
-			Blocking: true,
-			Message:  err.Error(),
-			Hint:     "Softprobe requires Linux >= 5.8 (or RHEL-based 4.18 with eBPF backports) and kernel BTF (CONFIG_DEBUG_INFO_BTF).",
+			Check:        "kernel_btf",
+			Status:       SoftprobeDiagnosticError,
+			Blocking:     true,
+			HardBlocking: true,
+			Message:      err.Error(),
+			Hint:         "Softprobe requires Linux >= 5.8 (or RHEL-based 4.18 with eBPF backports) and kernel BTF (CONFIG_DEBUG_INFO_BTF).",
 		}
 	}
 	return SoftprobeDiagnostic{
@@ -84,11 +85,12 @@ func checkSoftprobeKernel() SoftprobeDiagnostic {
 func checkSoftprobeArch() SoftprobeDiagnostic {
 	if spArch != "amd64" && spArch != "arm64" {
 		return SoftprobeDiagnostic{
-			Check:    "architecture",
-			Status:   SoftprobeDiagnosticError,
-			Blocking: true,
-			Message:  fmt.Sprintf("unsupported architecture %q", spArch),
-			Hint:     "Softprobe eBPF binaries are built for linux/amd64 and linux/arm64.",
+			Check:        "architecture",
+			Status:       SoftprobeDiagnosticError,
+			Blocking:     true,
+			HardBlocking: true,
+			Message:      fmt.Sprintf("unsupported architecture %q", spArch),
+			Hint:         "Softprobe eBPF binaries are built for linux/amd64 and linux/arm64.",
 		}
 	}
 	return SoftprobeDiagnostic{
@@ -103,11 +105,12 @@ func checkSoftprobeCgroup(cfg *Config) SoftprobeDiagnostic {
 	if path != "" {
 		if !spIsCgroup2(path) {
 			return SoftprobeDiagnostic{
-				Check:    "cgroup_v2",
-				Status:   SoftprobeDiagnosticError,
-				Blocking: true,
-				Message:  fmt.Sprintf("configured cgroup_filesystem.path %q is not a cgroup v2 mount", path),
-				Hint:     "Mount the host cgroup v2 hierarchy and point capture.engine.cgroup_filesystem.path at it (or leave empty to auto-detect /sys/fs/cgroup).",
+				Check:        "cgroup_v2",
+				Status:       SoftprobeDiagnosticError,
+				Blocking:     true,
+				HardBlocking: true,
+				Message:      fmt.Sprintf("configured cgroup_filesystem.path %q is not a cgroup v2 mount", path),
+				Hint:         "Mount the host cgroup v2 hierarchy and point capture.engine.cgroup_filesystem.path at it (or leave empty to auto-detect /sys/fs/cgroup).",
 			}
 		}
 		return SoftprobeDiagnostic{
@@ -126,11 +129,12 @@ func checkSoftprobeCgroup(cfg *Config) SoftprobeDiagnostic {
 		}
 	}
 	return SoftprobeDiagnostic{
-		Check:    "cgroup_v2",
-		Status:   SoftprobeDiagnosticError,
-		Blocking: true,
-		Message:  "no cgroup v2 mount found at /sys/fs/cgroup or /sys/fs/cgroup/unified",
-		Hint:     "Softprobe attaches connect/sk_lookup/sockops programs to cgroup v2. Mount it and configure capture.engine.cgroup_filesystem.path when running in a cgroup namespace.",
+		Check:        "cgroup_v2",
+		Status:       SoftprobeDiagnosticError,
+		Blocking:     true,
+		HardBlocking: true,
+		Message:      "no cgroup v2 mount found at /sys/fs/cgroup or /sys/fs/cgroup/unified",
+		Hint:         "Softprobe attaches connect/sk_lookup/sockops programs to cgroup v2. Mount it and configure capture.engine.cgroup_filesystem.path when running in a cgroup namespace.",
 	}
 }
 

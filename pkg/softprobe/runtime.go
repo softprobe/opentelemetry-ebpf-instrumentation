@@ -30,9 +30,16 @@ const (
 	defaultEgressPeekTimeout   = time.Second
 	defaultTLSPeekTimeout      = 5 * time.Second
 	defaultProxyHealthInterval = 500 * time.Millisecond
-	defaultPanicFuseWindow     = 10 * time.Second
-	defaultPanicFuseThreshold  = 5
+	maxPanicFuseCooldown       = time.Hour
 	maxUnknownProtocols        = 64
+)
+
+type panicFuseState string
+
+const (
+	panicFuseClosed   panicFuseState = "closed"
+	panicFuseOpen     panicFuseState = "open"
+	panicFuseHalfOpen panicFuseState = "half_open"
 )
 
 type RuntimeOption func(*Runtime)
@@ -148,11 +155,18 @@ type Runtime struct {
 	closing               bool
 	proxyHealthy          bool
 	fuseOpen              bool
+	fuseState             panicFuseState
 	panicTimes            []time.Time
 	failOpenTransitions   uint64
 	panicCount            uint64
 	failOpenSince         time.Time
 	activeConnsAtFailOpen int
+	fuseOpenedAt          time.Time
+	fuseCooldownUntil     time.Time
+	fuseProbeUntil        time.Time
+	fuseReopenCount       uint64
+	fuseRecoveries        uint64
+	permanentUnhealthy    bool
 	lastHeartbeat         time.Time
 	lastUnhealthyReason   string
 	unknownMu             sync.Mutex
@@ -164,6 +178,7 @@ type Runtime struct {
 }
 
 func NewRuntime(cfg Config, opts ...RuntimeOption) (*Runtime, error) {
+	rawRecordRate := cfg.RecordRate
 	cfg = cfg.WithDefaults()
 	var dialer net.Dialer
 	dialer.Timeout = defaultUpstreamDialTTL
@@ -183,6 +198,11 @@ func NewRuntime(cfg Config, opts ...RuntimeOption) (*Runtime, error) {
 	}
 	for _, opt := range opts {
 		opt(rt)
+	}
+	if RecordRateExceedsOne(rawRecordRate) {
+		rt.log.Warn("softprobe record_rate clamped to 1.0",
+			"configured", rawRecordRate,
+			"effective", cfg.RecordRate)
 	}
 
 	if rt.backendClient == nil && rt.cfg.BackendURL != "" {
@@ -442,6 +462,7 @@ func (r *Runtime) markProxyUnhealthy(reason string, attrs ...any) {
 	r.mu.Lock()
 	changed := r.proxyHealthy
 	r.proxyHealthy = false
+	r.permanentUnhealthy = true
 	if changed {
 		r.failOpenTransitions++
 		r.lastUnhealthyReason = reason
@@ -476,6 +497,7 @@ func (r *Runtime) proxyHealthLoop(ctx context.Context) {
 		case <-r.stopped:
 			return
 		case <-ticker.C:
+			r.tickPanicFuse(time.Now())
 			r.reportProxyHealthHeartbeat()
 		}
 	}
@@ -483,7 +505,8 @@ func (r *Runtime) proxyHealthLoop(ctx context.Context) {
 
 func (r *Runtime) recordPanic(component string) {
 	now := time.Now()
-	cutoff := now.Add(-defaultPanicFuseWindow)
+	fuseCfg := r.cfg.PanicFuse.withDefaults()
+	cutoff := now.Add(-fuseCfg.Window)
 	r.mu.Lock()
 	r.panicCount++
 	kept := r.panicTimes[:0]
@@ -494,10 +517,32 @@ func (r *Runtime) recordPanic(component string) {
 	}
 	kept = append(kept, now)
 	r.panicTimes = kept
-	opened := !r.fuseOpen && len(kept) >= defaultPanicFuseThreshold
 	activeConns := len(r.activeConns)
+	state := r.panicFuseStateLocked()
+	opened := false
+	reopened := false
 	var reportErr error
-	if opened {
+	switch {
+	case state == panicFuseHalfOpen:
+		opened = true
+		reopened = true
+		r.fuseState = panicFuseOpen
+		r.fuseOpen = true
+		if r.proxyHealthy {
+			r.failOpenTransitions++
+		}
+		r.proxyHealthy = false
+		r.lastUnhealthyReason = "panic fuse reopened after half-open probe"
+		r.failOpenSince = now
+		r.activeConnsAtFailOpen = activeConns
+		r.fuseOpenedAt = now
+		r.fuseReopenCount++
+		r.fuseProbeUntil = time.Time{}
+		r.fuseCooldownUntil = r.nextFuseCooldownLocked(now, fuseCfg)
+		reportErr = r.bridge.ReportProxyHealth(false)
+	case state == panicFuseClosed && len(kept) >= fuseCfg.Threshold:
+		opened = true
+		r.fuseState = panicFuseOpen
 		r.fuseOpen = true
 		if r.proxyHealthy {
 			r.failOpenTransitions++
@@ -506,20 +551,118 @@ func (r *Runtime) recordPanic(component string) {
 		r.lastUnhealthyReason = "panic fuse opened"
 		r.failOpenSince = now
 		r.activeConnsAtFailOpen = activeConns
+		r.fuseOpenedAt = now
+		r.fuseCooldownUntil = r.nextFuseCooldownLocked(now, fuseCfg)
 		reportErr = r.bridge.ReportProxyHealth(false)
 	}
+	reopenCount := r.fuseReopenCount
+	cooldownUntil := r.fuseCooldownUntil
 	r.mu.Unlock()
 	if !opened {
 		return
 	}
-	r.log.Error("softprobe dataplane fuse opened: failing open after repeated panics",
-		"scope", component,
-		"active_conns", activeConns,
-		"fail_open_since", now,
-		"threshold", defaultPanicFuseThreshold,
-		"window", defaultPanicFuseWindow)
+	if reopened {
+		r.log.Error("softprobe dataplane fuse reopened after half-open panic",
+			"scope", component,
+			"active_conns", activeConns,
+			"fail_open_since", now,
+			"fuse_state", string(panicFuseOpen),
+			"reopen_count", reopenCount,
+			"cooldown_until", cooldownUntil,
+			"threshold", fuseCfg.Threshold,
+			"window", fuseCfg.Window)
+	} else {
+		r.log.Error("softprobe dataplane fuse opened: failing open after repeated panics",
+			"scope", component,
+			"active_conns", activeConns,
+			"fail_open_since", now,
+			"fuse_state", string(panicFuseOpen),
+			"reopen_count", reopenCount,
+			"cooldown_until", cooldownUntil,
+			"threshold", fuseCfg.Threshold,
+			"window", fuseCfg.Window)
+	}
 	if reportErr != nil {
 		r.log.Debug("failed reporting softprobe proxy unhealthy", "error", reportErr)
+	}
+}
+
+func (r *Runtime) panicFuseStateLocked() panicFuseState {
+	if r.fuseState == "" {
+		return panicFuseClosed
+	}
+	return r.fuseState
+}
+
+func (r *Runtime) nextFuseCooldownLocked(now time.Time, cfg PanicFuseConfig) time.Time {
+	if cfg.Cooldown <= 0 {
+		return time.Time{}
+	}
+	delay := cfg.Cooldown
+	for i := uint64(0); i < r.fuseReopenCount && delay < maxPanicFuseCooldown; i++ {
+		delay *= 2
+	}
+	if delay > maxPanicFuseCooldown {
+		delay = maxPanicFuseCooldown
+	}
+	return now.Add(delay)
+}
+
+func (r *Runtime) tickPanicFuse(now time.Time) {
+	fuseCfg := r.cfg.PanicFuse.withDefaults()
+	r.mu.Lock()
+	state := r.panicFuseStateLocked()
+	var (
+		startedProbe bool
+		recovered    bool
+		reportErr    error
+	)
+	switch state {
+	case panicFuseOpen:
+		if r.closing || r.permanentUnhealthy || fuseCfg.Cooldown <= 0 ||
+			r.fuseCooldownUntil.IsZero() || now.Before(r.fuseCooldownUntil) {
+			r.mu.Unlock()
+			return
+		}
+		r.fuseState = panicFuseHalfOpen
+		r.fuseOpen = false
+		r.proxyHealthy = true
+		r.lastHeartbeat = now
+		r.fuseCooldownUntil = time.Time{}
+		r.fuseProbeUntil = now.Add(fuseCfg.ProbeWindow)
+		r.panicTimes = nil
+		reportErr = r.bridge.ReportProxyHealth(true)
+		startedProbe = true
+	case panicFuseHalfOpen:
+		if r.closing || now.Before(r.fuseProbeUntil) {
+			r.mu.Unlock()
+			return
+		}
+		r.fuseState = panicFuseClosed
+		r.fuseOpen = false
+		r.fuseProbeUntil = time.Time{}
+		r.fuseCooldownUntil = time.Time{}
+		r.fuseOpenedAt = time.Time{}
+		r.fuseReopenCount = 0
+		r.fuseRecoveries++
+		r.panicTimes = nil
+		r.lastUnhealthyReason = ""
+		r.failOpenSince = time.Time{}
+		r.activeConnsAtFailOpen = 0
+		recovered = true
+	default:
+	}
+	r.mu.Unlock()
+	if reportErr != nil {
+		r.log.Debug("failed reporting softprobe recovery probe health", "error", reportErr)
+	}
+	if startedProbe {
+		r.log.Info("softprobe dataplane panic fuse half-open probe started",
+			"fuse_state", string(panicFuseHalfOpen),
+			"probe_until", now.Add(fuseCfg.ProbeWindow))
+	}
+	if recovered {
+		r.log.Info("softprobe dataplane panic fuse recovered", "fuse_state", string(panicFuseClosed))
 	}
 }
 

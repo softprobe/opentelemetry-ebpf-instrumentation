@@ -25,14 +25,21 @@ When `extensions.obi.softprobe.enabled: true`, OBI runs a preflight check and
 logs one line per check (`kernel_btf`, `architecture`, `cgroup_v2`,
 `capabilities`, `proc_visibility`).
 
-- `blocking` failures:
-  - with `capture.safety.enforce_system_capabilities: true`: OBI exits with an
-    error;
-  - otherwise: OBI logs a clear error, disables the Softprobe data plane, and
-    continues in fail-open mode (business traffic remains direct).
-- `proc_visibility` is a warning: egress capture can still work, but ingress
-  app-port discovery may be incomplete. Enable hostPID and `CAP_SYS_PTRACE` /
-  `CAP_DAC_READ_SEARCH` when ingress interception is required.
+Preflight enforcement is controlled by `softprobe.preflight_mode`:
+
+- `warn` (default): only hard failures disable Softprobe (or exit OBI when
+  `capture.safety.enforce_system_capabilities: true`):
+  - hard failures: `kernel_btf`, `architecture`, and `cgroup_v2` (explicitly
+    configured path is not cgroup v2 or no cgroup v2 mount is detected);
+  - soft failures (`capabilities` missing or capability query failure) are
+    logged as warnings with hints and do not disable Softprobe; actual BPF
+    loading/attach remains the source of truth.
+- `strict`: restores the previous behavior where every `blocking` diagnostic
+  (including capability failures) disables Softprobe, or exits when
+  `enforce_system_capabilities: true`.
+- `proc_visibility` is a warning in both modes: egress capture can still work,
+  but ingress app-port discovery may be incomplete. Enable hostPID and
+  `CAP_SYS_PTRACE` / `CAP_DAC_READ_SEARCH` when ingress interception is required.
 
 The preflight check is diagnostic only. Actual BPF verifier loading and attach
 remain the source of truth.
@@ -161,14 +168,34 @@ Application and platform requirements:
   are recycled.
 - Operations: alert on the `softprobe` object in `/healthz`:
   - `proxy_healthy == false` for more than 30s;
-  - `fuse_open == true`;
+  - `fuse_open == true` or `fuse_state != closed`;
   - `fail_open_transitions` increases within 5m;
   - `panic_count` increases;
+  - `fuse_reopen_count` increases (half-open probe failed);
   - `tls.handshake_failures` / `tls.passthrough_bypass` grows unexpectedly.
   `fail_open_since` and `active_conns_at_fail_open` show when fail-open began
   and roughly how many existing egress connections remain pinned to the proxy.
 - Recovery: `SIGCONT` or restarting OBI makes new connections use the proxy
-  again. `fuse_open` is a latch until OBI restarts.
+  again. By default (`panic_fuse.cooldown: 0s`) `fuse_open` is a latch until
+  OBI restarts. Configure controlled half-open recovery explicitly:
+
+```yaml
+softprobe:
+  panic_fuse:
+    threshold: 5          # panics that open the fuse
+    window: 10s           # panic counting window
+    cooldown: 0s          # 0s = permanent latch; >0 enables half-open probing
+    probe_window: 30s     # stable window after a probe before closing the fuse
+```
+
+  When `cooldown > 0`, after the cooldown OBI reports healthy again for
+  `probe_window` (`fuse_state: half_open`, `fuse_open: false`,
+  `proxy_healthy: true`). Any panic during the probe reopens the fuse
+  immediately and doubles the next cooldown, capped at 1 hour, to avoid probe
+  flapping. Successful probes close the fuse, reset the backoff, and increment
+  `fuse_recoveries`. Half-open recovery only applies to the panic fuse;
+  listener/accept infrastructure failures stay fail-open until OBI is
+  restarted.
 - Kubernetes: `terminationGracePeriodSeconds` must exceed `softprobe.flush_timeout`
   (default 30s) so graceful shutdown can flush.
 
@@ -185,10 +212,12 @@ Application and platform requirements:
   overhead dominates.
 - `softprobe.unknown_protocol_policy: log` records bounded discovery metadata
   for unsupported egress protocols; it never logs raw payloads.
-- `softprobe.record_rate` must be between `0` and `1`. `0` disables recording
-  and exchange capture completely; values between `0` and `1` sample by trace
-  ID (unknown/zero trace IDs still use client-port fallback capture while
-  recording is enabled).
+- `softprobe.record_rate` must be a finite value `>= 0`. Values between `0`
+  and `1` sample by trace ID (unknown/zero trace IDs still use client-port
+  fallback capture while recording is enabled); `0` disables recording and
+  exchange capture completely. Values `> 1` are accepted for backward
+  compatibility and clamped to `1.0` with a startup warning. Negative, NaN, or
+  infinite values remain configuration errors.
 - `softprobe.excluded_ports` adds destination ports that must never be
   intercepted (up to 1024 ports), in addition to the proxy ports and loopback
   backend/vector ports detected automatically. Excluded-port targets bypass

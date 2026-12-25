@@ -18,14 +18,41 @@ func TestConfigRecordRateAndExcludedPortsValidation(t *testing.T) {
 	base.Enabled = true
 	base.AppID = "travel-ota"
 
-	for _, rate := range []float64{-0.1, 1.0001, math.NaN(), math.Inf(1)} {
+	for _, rate := range []float64{-0.1, math.NaN(), math.Inf(1), math.Inf(-1)} {
 		cfg := base
 		cfg.RecordRate = rate
 		require.ErrorContains(t, cfg.Validate(), "record_rate")
 	}
+	clampedRate := base
+	clampedRate.RecordRate = 1.5
+	require.NoError(t, clampedRate.Validate())
+	assert.Equal(t, 1.0, clampedRate.WithDefaults().RecordRate)
 	zeroRate := base
 	zeroRate.RecordRate = 0
 	require.NoError(t, zeroRate.Validate())
+
+	for _, mode := range []string{"warn", "strict"} {
+		cfg := base
+		cfg.PreflightMode = mode
+		require.NoError(t, cfg.Validate())
+	}
+	badMode := base
+	badMode.PreflightMode = "off"
+	require.ErrorContains(t, badMode.Validate(), "preflight_mode")
+
+	defaults := DefaultConfig()
+	assert.Equal(t, PreflightModeWarn, defaults.PreflightMode)
+	assert.Equal(t, DefaultPanicFuseConfig(), defaults.PanicFuse)
+	for _, fuse := range []PanicFuseConfig{
+		{Threshold: -1, Window: time.Second, ProbeWindow: time.Second},
+		{Threshold: 1, Window: -time.Second, ProbeWindow: time.Second},
+		{Threshold: 1, Window: time.Second, Cooldown: -time.Second, ProbeWindow: time.Second},
+		{Threshold: 1, Window: time.Second, ProbeWindow: -time.Second},
+	} {
+		cfg := base
+		cfg.PanicFuse = fuse
+		require.ErrorContains(t, cfg.Validate(), "panic_fuse")
+	}
 
 	for _, ports := range [][]int{{0}, {65536}, {-1}} {
 		cfg := base

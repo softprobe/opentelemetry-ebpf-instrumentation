@@ -6,6 +6,7 @@ package convert // import "go.opentelemetry.io/obi/internal/config/convert"
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"slices"
 	"strings"
@@ -29,6 +30,13 @@ func defaultSoftprobeExtension() *schema.Softprobe {
 		TLSIntercept: &schema.TLSIntercept{
 			Mode:  softprobe.DefaultTLSInterceptMode,
 			Ports: []int{softprobe.DefaultTLSInterceptPort},
+		},
+		PreflightMode: softprobe.DefaultPreflightMode,
+		PanicFuse: &schema.PanicFuse{
+			Threshold:   softprobe.DefaultPanicFuseThreshold,
+			Window:      schema.Duration(softprobe.DefaultPanicFuseWindow),
+			Cooldown:    schema.Duration(softprobe.DefaultPanicFuseCooldown),
+			ProbeWindow: schema.Duration(softprobe.DefaultPanicFuseProbeWindow),
 		},
 	}
 }
@@ -65,6 +73,13 @@ func softprobeExtension(cfg softprobe.Config) *schema.Softprobe {
 			PassthroughHosts: slices.Clone(cfg.TLSIntercept.PassthroughHosts),
 			CACertFile:       cfg.TLSIntercept.CACertFile,
 			CAKeyFile:        cfg.TLSIntercept.CAKeyFile,
+		},
+		PreflightMode: cfg.PreflightMode,
+		PanicFuse: &schema.PanicFuse{
+			Threshold:   cfg.PanicFuse.Threshold,
+			Window:      schema.Duration(cfg.PanicFuse.Window),
+			Cooldown:    schema.Duration(cfg.PanicFuse.Cooldown),
+			ProbeWindow: schema.Duration(cfg.PanicFuse.ProbeWindow),
 		},
 	}
 }
@@ -103,6 +118,8 @@ func applyV2Softprobe(cfg *obi.Config, src *schema.Softprobe, complete bool) err
 		ExcludedPorts:         slices.Clone(src.ExcludedPorts),
 		HTTPStreamIdleTimeout: src.HTTPStreamIdleTimeout.TimeDuration(),
 		TLSIntercept:          resolveV2TLSIntercept(src.TLSIntercept),
+		PreflightMode:         resolveV2PreflightMode(src.PreflightMode),
+		PanicFuse:             resolveV2PanicFuse(src.PanicFuse),
 	}
 	if !complete {
 		resolved = resolved.WithDefaults()
@@ -116,6 +133,12 @@ func applyV2Softprobe(cfg *obi.Config, src *schema.Softprobe, complete bool) err
 	}
 	if resolved.HTTPStreamIdleTimeout == 0 {
 		resolved.HTTPStreamIdleTimeout = softprobe.DefaultHTTPStreamIdleTimeout
+	}
+	if softprobe.RecordRateExceedsOne(resolved.RecordRate) {
+		slog.Warn("softprobe record_rate clamped to 1.0",
+			"configured", resolved.RecordRate,
+			"effective", softprobe.DefaultRecordRate)
+		resolved.RecordRate = softprobe.DefaultRecordRate
 	}
 	resolved.OutputFormat = softprobe.NormalizeOutputFormat(resolved.OutputFormat)
 	if resolved.OutputFormat == "" {
@@ -136,6 +159,34 @@ func applyV2Softprobe(cfg *obi.Config, src *schema.Softprobe, complete bool) err
 	}
 	cfg.Softprobe = resolved
 	return nil
+}
+
+func resolveV2PreflightMode(raw string) string {
+	mode := strings.ToLower(strings.TrimSpace(raw))
+	if mode == "" {
+		return softprobe.DefaultPreflightMode
+	}
+	return mode
+}
+
+func resolveV2PanicFuse(src *schema.PanicFuse) softprobe.PanicFuseConfig {
+	resolved := softprobe.DefaultPanicFuseConfig()
+	if src == nil {
+		return resolved
+	}
+	if src.Threshold != 0 {
+		resolved.Threshold = src.Threshold
+	}
+	if src.Window != 0 {
+		resolved.Window = src.Window.TimeDuration()
+	}
+	if src.Cooldown != 0 {
+		resolved.Cooldown = src.Cooldown.TimeDuration()
+	}
+	if src.ProbeWindow != 0 {
+		resolved.ProbeWindow = src.ProbeWindow.TimeDuration()
+	}
+	return resolved
 }
 
 func resolveV2TLSIntercept(src *schema.TLSIntercept) softprobe.TLSInterceptConfig {

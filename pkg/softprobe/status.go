@@ -49,6 +49,11 @@ type Status struct {
 	Enabled                bool                         `json:"enabled"`
 	ProxyHealthy           bool                         `json:"proxy_healthy"`
 	FuseOpen               bool                         `json:"fuse_open"`
+	FuseState              string                       `json:"fuse_state"`
+	FuseOpenedAt           time.Time                    `json:"fuse_opened_at,omitempty"`
+	FuseCooldownUntil      time.Time                    `json:"fuse_cooldown_until,omitempty"`
+	FuseReopenCount        uint64                       `json:"fuse_reopen_count"`
+	FuseRecoveries         uint64                       `json:"fuse_recoveries"`
 	FailOpenTransitions    uint64                       `json:"fail_open_transitions"`
 	FailOpenSince          time.Time                    `json:"fail_open_since,omitempty"`
 	ActiveConnsAtFailOpen  int                          `json:"active_conns_at_fail_open"`
@@ -77,6 +82,11 @@ func (r *Runtime) Status() Status {
 		Enabled:               r.cfg.Enabled,
 		ProxyHealthy:          r.proxyHealthy,
 		FuseOpen:              r.fuseOpen,
+		FuseState:             string(r.panicFuseStateLocked()),
+		FuseOpenedAt:          r.fuseOpenedAt,
+		FuseCooldownUntil:     r.fuseCooldownUntil,
+		FuseReopenCount:       r.fuseReopenCount,
+		FuseRecoveries:        r.fuseRecoveries,
 		FailOpenTransitions:   r.failOpenTransitions,
 		FailOpenSince:         r.failOpenSince,
 		ActiveConnsAtFailOpen: r.activeConnsAtFailOpen,

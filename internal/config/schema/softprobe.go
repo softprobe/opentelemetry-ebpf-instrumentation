@@ -23,6 +23,15 @@ type Softprobe struct {
 	ExcludedPorts         []int         `yaml:"excluded_ports"`
 	HTTPStreamIdleTimeout Duration      `yaml:"http_stream_idle_timeout"`
 	TLSIntercept          *TLSIntercept `yaml:"tls_intercept,omitempty"`
+	PreflightMode         string        `yaml:"preflight_mode"`
+	PanicFuse             *PanicFuse    `yaml:"panic_fuse,omitempty"`
+}
+
+type PanicFuse struct {
+	Threshold   int      `yaml:"threshold"`
+	Window      Duration `yaml:"window"`
+	Cooldown    Duration `yaml:"cooldown"`
+	ProbeWindow Duration `yaml:"probe_window"`
 }
 
 type TLSIntercept struct {
